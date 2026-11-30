@@ -44,7 +44,7 @@ test('the pattern and the exported list agree: of every printable ASCII characte
   for (let code = 32; code <= 126; code++) {
     const c = String.fromCharCode(code)
     try {
-      seedPassword(both('ab' + c + 'cd'))
+      seedPassword(both('abc' + c + 'def'))
       accepted.add(c)
     } catch {
       // refused
@@ -286,4 +286,87 @@ test('the not-set message also names a second, empty line of the same name lower
   // a value of characters that appear nowhere in the message is not echoed either
   const blank = messageFor({ SEED_PASSWORD: ' \t ' })
   assert.equal(blank, message)
+})
+
+test('a value shorter than 6 characters is refused, as the last check; 6 is taken', () => {
+  for (const v of ['a', 'abcd', 'abcde', '%^*+=', '12345']) {
+    assert.throws(() => seedPassword(both(v)), /at least 6 characters/, `${v.length} characters`)
+  }
+  for (const v of ['abcdef', 'abcdefg', '%^*+=!', '123456']) {
+    assert.equal(seedPassword(both(v)), v)
+  }
+})
+
+test('the minimum message names the minimum, holds no character of the value, and is the same for every short value', () => {
+  // These characters appear nowhere in the message, so any echo of the value would show.
+  const message = messageFor(both('%^*+='))
+  for (const ch of '%^*+=') assert.ok(!message.includes(ch))
+  assert.match(message, /at least 6 characters/)
+  assert.match(message, /SEED_PASSWORD/)
+  assert.match(message, /Nothing was changed/)
+  assert.equal(message, messageFor(both('abcde')))
+  assert.equal(message, messageFor(both('1')))
+})
+
+test('the minimum is the last check: a short value with a wrong length is refused for its length, a short value with a forbidden character for its character', () => {
+  assert.match(messageFor({ SEED_PASSWORD: 'abcde', SEED_PASSWORD_LENGTH: '9' }), /characters long, but/)
+  assert.match(messageFor({ SEED_PASSWORD: 'ab#', SEED_PASSWORD_LENGTH: '3' }), /does not accept/)
+  assert.match(messageFor({ SEED_PASSWORD: 'abcde' }), /SEED_PASSWORD_LENGTH is not set/)
+})
+
+test('exactly two names are read from the environment: SEED_PASSWORD and SEED_PASSWORD_LENGTH', () => {
+  const read = new Set<string>()
+  const source: Record<string, string> = { SEED_PASSWORD: 'purple-giraffe', SEED_PASSWORD_LENGTH: '14', OTHER_ONE: 'x' }
+  const spy = new Proxy(source, {
+    get(target, name) {
+      if (typeof name === 'string') read.add(name)
+      return target[name as string]
+    },
+    has(target, name) {
+      if (typeof name === 'string') read.add(name)
+      return name in target
+    },
+    ownKeys() {
+      read.add('<<enumerated>>')
+      return Reflect.ownKeys(source)
+    },
+  })
+  seedPassword(spy)
+  assert.deepEqual([...read].sort(), ['SEED_PASSWORD', 'SEED_PASSWORD_LENGTH'])
+  read.clear()
+  for (const env of [{}, { SEED_PASSWORD: 'a#b' }, { SEED_PASSWORD: 'abc' }, { SEED_PASSWORD: 'abcdefgh', SEED_PASSWORD_LENGTH: '3' }]) {
+    const spy2 = new Proxy(env as Record<string, string>, {
+      get(target, name) {
+        if (typeof name === 'string') read.add(name)
+        return target[name as string]
+      },
+    })
+    try {
+      seedPassword(spy2)
+    } catch {
+      // refused
+    }
+  }
+  for (const name of read) assert.ok(['SEED_PASSWORD', 'SEED_PASSWORD_LENGTH'].includes(name), name)
+})
+
+test('with other settings set to words of the same length, the value of SEED_PASSWORD is what comes back', () => {
+  const env = {
+    SEED_PASSWORD: 'purple-giraffe', // 14
+    SEED_PASSWORD_LENGTH: '14',
+    SEED_PASSWORD_OVERRIDE: 'orange-penguin', // 14
+    PASSWORD: 'yellow-dolphin',
+    DEMO_PASSWORD: 'silver-badger1',
+    SEED_PASS: 'golden-falcon-',
+    SEED_PASSWORD_FALLBACK: 'bronze-lizard-',
+    seed_password: 'copper-heron-1',
+  }
+  assert.equal(seedPassword(env), 'purple-giraffe')
+})
+
+test('the not-set message also names a value that begins with a #, which arrives empty', () => {
+  const message = messageFor({})
+  assert.match(message, /begins with a #/)
+  assert.match(message, /nothing is left of it/)
+  assert.equal(messageFor({ SEED_PASSWORD: '' }), message)
 })

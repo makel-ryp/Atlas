@@ -22,7 +22,9 @@ writes to the same `ryp-core` database the hosted app reads:
 cd ~/dev/ATR/atlas && npm run seed
 ```
 
-The seed needs `SEED_PASSWORD` and `SEED_PASSWORD_LENGTH` (the number of characters in the password) set in `.env.local`, or in `.env` when there is no `.env.local`, and it sets every demo account's password to that value. The length is there so a value the env file cut short is caught before any account changes. Ask the owner for the value before the day, not at the cold start; without it the seed stops with a plain message. At the end it prints how long the password was. Write each name once in the env file (when a name is written twice, the lower line counts), and a value already set in the shell wins over the file for both settings. When the seed has run, check that the length on its last line is the one you wrote: the seed cannot tell where a value came from.
+The seed needs `SEED_PASSWORD` and `SEED_PASSWORD_LENGTH` (the number of characters in the password) set in `.env.local`, or in `.env` when there is no `.env.local`, and it sets every demo account's password to that value. The length is there so a value the env file cut short is caught before any account changes. Ask the owner for the value before the day, not at the cold start; without it the seed stops with a plain message. The password must be at least 6 characters long. Write each name once in the env file (when a name is written twice, the lower line counts), and a value already set in the shell wins over the file for both settings. A run that changed the accounts ends with a closing line that gives the password's length; a run that ends without it did nothing or did not finish, and one that stopped part-way may have changed some of the four accounts and not the others, so run it again until the closing line shows. Check that the length on it is the one you wrote (the seed cannot tell where a value came from): when it is not, the accounts now hold a password you did not mean, so find the other setting (the shell, `.env.local`, a second line), remove it, and run the seed again.
+
+**On Windows, `npm run seed` does not reach node:** npm's default script shell there cannot run this command line, and with a `.env.local` present it ends with no message and exit code 0, having done nothing. On Windows start the seed with node directly, from the repo's folder, naming the env file: `node --env-file=.env.local --import tsx/esm scripts/seed.ts` (`.env` in place of `.env.local` when there is no `.env.local`). Look for the closing line either way.
 
 Then open the site in a **private window** — a remembered session skips the login screen, and step 1
 is the login screen. (From inside the coach dashboard there is now a **Sign out** link in the top
@@ -55,7 +57,7 @@ the fix is `npm run seed`, not the URL.
 | `demo.coach@rypgolf.com` | `<DEMO_PASSWORD>` | Sam Ellis, coach |
 | `demo.admin@rypgolf.com` | `<DEMO_PASSWORD>` | Ops, admin |
 
-`<DEMO_PASSWORD>`: ask the owner for it. Each run of the seed sets all four demo accounts to the `SEED_PASSWORD` of whoever runs it, so running it changes the password for everyone.
+`<DEMO_PASSWORD>`: ask the owner for it. Each run of the seed that finishes (its closing line shows) sets all four demo accounts to the `SEED_PASSWORD` of whoever runs it, so running it changes the password for everyone.
 
 ⚠️ **Do not run `npm run seed` mid-demo.** It resets the pending coach edge, which step 4 needs, and
 it reopens every intake.
