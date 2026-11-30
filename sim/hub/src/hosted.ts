@@ -1,0 +1,587 @@
+// The hosted server: the same scoring library as the PC hub, kept in a database, open to the internet
+// only with a key per bay. It is a second server beside server.ts, not a change to it.
+//
+// What it promises:
+// - A post is answered 200 only after its transaction is committed. If a commit fails or its outcome is not
+//   known, or the writer connection is lost, it answers 503 and asks the process to end; Railway starts it
+//   again and it reads the truth back.
+// - No answer shows a post that is not committed: reads are served from a view made after each commit.
+// - One writer: the writer connection holds a database advisory lock for as long as the server runs. A
+//   second copy waits, answering 503 busy, and takes over when the first ends.
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { createHash } from 'node:crypto';
+import pg from 'pg';
+import { RoundBook, UnknownLayoutError, validateRecord, MAX_RECORDS, type IngestCounts, type ShotRecord } from '../../core/src/index.js';
+import { MAX_ACTIVE_POSTS, MAX_BODY_BYTES } from './server.js';
+import { BAY_RE, ensureSchema, fingerprintOf, WRITER_LOCK_KEY } from './hosted-db.js';
+
+export type HostedState = 'waiting' | 'loading' | 'ready' | 'ending';
+
+export interface HostedOptions {
+  /** The database address. Never printed. */
+  databaseUrl: string;
+  /** 0 picks a free port. Default 8080 (Railway passes its own through main.ts). */
+  port?: number;
+  /** Default 0.0.0.0. Tests use 127.0.0.1. */
+  host?: string;
+  /** Default 32 MB. */
+  maxBodyBytes?: number;
+  /** Default 30 seconds. */
+  bodyTimeoutMs?: number;
+  /** How often a server without the writer lock tries again. Default 2000 ms. */
+  lockRetryMs?: number;
+  /** Where status lines go (counts, states, bay names and codes only). Default console.log. */
+  log?: (line: string) => void;
+  warn?: (line: string) => void;
+  /** How the process ends when the server cannot stand behind its answers. Default process.exit. A test sees it called. */
+  exit?: (code: number) => void;
+  /** Test hooks, never set outside the tests. */
+  hooks?: {
+    /** Replaces the COMMIT of a post. A test makes it fail, or fail after the commit has been made. */
+    commit?: (client: pg.Client) => Promise<void>;
+  };
+}
+
+export interface Hosted {
+  listen(): Promise<{ host: string; port: number }>;
+  close(): Promise<void>;
+  address(): { host: string; port: number } | undefined;
+  state(): HostedState;
+  /** Resolves when the server holds the writer lock and has read its posts back. Rejects if it is closed or ends first. */
+  whenReady(): Promise<void>;
+}
+
+class BodyTooLarge extends Error {}
+class BodyTimeout extends Error {}
+class ClientAborted extends Error {}
+
+interface Bay {
+  book: RoundBook;
+  /** The current stream, the number of its last post, a hash of that post's records, and the counts it was answered with. */
+  stream: string;
+  last: number;
+  lastHash: string;
+  lastCounts: IngestCounts;
+  /** Every stream this bay has ever taken a post from. */
+  seen: Set<string>;
+  /** The answer to a read: made after each commit, so it never shows a post that is not committed. */
+  view: string;
+}
+
+const EMPTY_VIEW = JSON.stringify({ rounds: [], rangeShots: 0, issues: [] });
+const STREAM_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const POST_RE = /^[1-9][0-9]{0,8}$/;
+const TOKEN_RE = /^Bearer +([A-Za-z0-9_-]{16,128})$/i;
+const ROUTE_RE = /^\/v1\/bays\/([^/]+)\/(shots|rounds)$/;
+const PAGE = 200;
+
+function hashRecords(records: unknown): string {
+  return createHash('sha256').update(JSON.stringify(records)).digest('hex');
+}
+
+function viewOf(book: RoundBook): string {
+  return JSON.stringify({ rounds: book.rounds(), rangeShots: book.rangeShots, issues: book.issues() });
+}
+
+function isJson(contentType: string | undefined): boolean {
+  if (contentType === undefined) return false;
+  return (contentType.split(';')[0] as string).trim().toLowerCase() === 'application/json';
+}
+
+/** Only a plain code ever reaches the console. */
+function plainCode(e: unknown): string {
+  const code = (e as NodeJS.ErrnoException | undefined)?.code;
+  return typeof code === 'string' && /^[A-Za-z0-9_]{1,40}$/.test(code) ? code : 'error';
+}
+
+/** Builds the hosted server. Nothing runs, connects or listens until listen() is called. */
+export function createHosted(options: HostedOptions): Hosted {
+  const log = options.log ?? ((l: string) => console.log(l));
+  const warn = options.warn ?? ((l: string) => console.warn(l));
+  const exit = options.exit ?? ((code: number) => process.exit(code));
+  const limit = options.maxBodyBytes ?? MAX_BODY_BYTES;
+  const bodyTimeoutMs = options.bodyTimeoutMs ?? 30_000;
+  const retryMs = options.lockRetryMs ?? 2000;
+  const wantedPort = options.port ?? 8080;
+  const wantedHost = options.host ?? '0.0.0.0';
+
+  let server: Server | undefined;
+  let bound: { host: string; port: number } | undefined;
+  let state: HostedState = 'waiting';
+  let closing = false;
+  let holding = false;
+  let writer: pg.Client | undefined;
+  let pool: pg.Pool | undefined;
+  let retryTimer: NodeJS.Timeout | undefined;
+  let exitTimer: NodeJS.Timeout | undefined;
+  let activePosts = 0;
+  const bays = new Map<string, Bay>();
+  const waiters: Array<{ ok: () => void; fail: (e: Error) => void }> = [];
+  // everything that changes the state runs one at a time, in the order the bodies finish arriving
+  let chain: Promise<unknown> = Promise.resolve();
+
+  function setState(s: HostedState): void {
+    state = s;
+    if (s === 'ready') for (const w of waiters.splice(0)) w.ok();
+    if (s === 'ending') for (const w of waiters.splice(0)) w.fail(new Error('the server ended before it was ready'));
+  }
+
+  /** The server can no longer stand behind its answers. Every request is 503 from now on and the process is asked to end. */
+  function fatal(why: string, code?: unknown): void {
+    if (state === 'ending') return;
+    setState('ending');
+    warn(`hosted server is ending: ${why}${code === undefined ? '' : ` (${plainCode(code)})`}`);
+    if (!closing) exitTimer = setTimeout(() => exit(1), 100);
+  }
+
+  function send(res: ServerResponse, status: number, body: unknown, extra: Record<string, string> = {}): void {
+    const text = typeof body === 'string' ? body : JSON.stringify(body);
+    res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text), ...extra });
+    res.end(text);
+  }
+
+  function refuseAndDrain(req: IncomingMessage, res: ServerResponse, status: number, body: unknown, extra: Record<string, string> = {}): void {
+    send(res, status, body, extra);
+    req.resume();
+    const timer = setTimeout(() => req.destroy(), 2000);
+    timer.unref();
+    const stop = (): void => clearTimeout(timer);
+    req.once('end', stop);
+    req.once('close', stop);
+  }
+
+  function readBody(req: IncomingMessage): Promise<Buffer> {
+    return new Promise((resolve, reject) => {
+      const declared = Number(req.headers['content-length']);
+      if (Number.isFinite(declared) && declared > limit) {
+        reject(new BodyTooLarge());
+        return;
+      }
+      const parts: Buffer[] = [];
+      let size = 0;
+      let ended = false;
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new BodyTimeout());
+      }, bodyTimeoutMs);
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        req.off('data', onData);
+        req.off('end', onEnd);
+        req.off('error', onError);
+        req.off('close', onClose);
+      };
+      const onData = (c: Buffer): void => {
+        size += c.length;
+        if (size > limit) {
+          cleanup();
+          reject(new BodyTooLarge());
+          return;
+        }
+        parts.push(c);
+      };
+      const onEnd = (): void => {
+        ended = true;
+        cleanup();
+        resolve(Buffer.concat(parts));
+      };
+      const onError = (e: Error): void => {
+        cleanup();
+        reject((e as NodeJS.ErrnoException).code === 'ECONNRESET' ? new ClientAborted() : e);
+      };
+      const onClose = (): void => {
+        if (ended) return;
+        cleanup();
+        reject(new ClientAborted());
+      };
+      req.on('data', onData);
+      req.on('end', onEnd);
+      req.on('error', onError);
+      req.on('close', onClose);
+    });
+  }
+
+  // ---- the writer: the lock, and reading the posts back ----
+
+  function bayOf(name: string): Bay {
+    let b = bays.get(name);
+    if (b === undefined) {
+      b = { book: new RoundBook(), stream: '', last: 0, lastHash: '', lastCounts: { added: 0, revised: 0, unchanged: 0, conflicts: 0 }, seen: new Set(), view: EMPTY_VIEW };
+      bays.set(name, b);
+    }
+    return b;
+  }
+
+  async function load(w: pg.Client): Promise<void> {
+    setState('loading');
+    log('hosted: holding the writer lock, reading posts back');
+    bays.clear();
+    let after = '0';
+    let posts = 0;
+    for (;;) {
+      const r = await w.query('select seq, bay, stream, records from sim_posts where seq > $1::bigint order by seq limit $2', [after, PAGE]);
+      if (r.rows.length === 0) break;
+      for (const row of r.rows as Array<{ seq: string; bay: string; stream: string; records: string }>) {
+        const b = bayOf(row.bay);
+        b.book.ingest(JSON.parse(row.records) as ShotRecord[]);
+        b.seen.add(row.stream);
+        after = row.seq;
+        posts++;
+      }
+    }
+    const st = await w.query('select bay, stream, last_post, last_hash, last_counts from sim_bays');
+    for (const row of st.rows as Array<{ bay: string; stream: string; last_post: number; last_hash: string; last_counts: IngestCounts }>) {
+      const b = bayOf(row.bay);
+      b.stream = row.stream;
+      b.last = row.last_post;
+      b.lastHash = row.last_hash;
+      b.lastCounts = row.last_counts;
+      b.seen.add(row.stream);
+    }
+    for (const b of bays.values()) b.view = viewOf(b.book);
+    log(`hosted: ready, ${posts} posts read back for ${bays.size} bays`);
+  }
+
+  function dropWriter(): void {
+    const w = writer;
+    writer = undefined;
+    holding = false;
+    if (w !== undefined) {
+      w.removeAllListeners('error');
+      w.on('error', () => undefined);
+      void w.end().catch(() => undefined);
+    }
+  }
+
+  function schedule(): void {
+    if (closing || state === 'ending') return;
+    retryTimer = setTimeout(() => void attempt(), retryMs);
+  }
+
+  /** Connects, makes the tables if they are missing, and tries for the writer lock; on success reads the posts back. */
+  async function attempt(): Promise<void> {
+    if (closing || state === 'ending') return;
+    try {
+      if (writer === undefined) {
+        const w = new pg.Client({ connectionString: options.databaseUrl, keepAlive: true, connectionTimeoutMillis: 10_000 });
+        w.on('error', (e) => {
+          if (holding) fatal('the writer connection was lost', e);
+          else if (writer === w) dropWriter();
+        });
+        w.on('end', () => {
+          if (holding && !closing) fatal('the writer connection was lost');
+        });
+        await w.connect();
+        writer = w;
+        await ensureSchema(w);
+        log('hosted: connected to the database, waiting for the writer lock');
+      }
+      const got = (await writer.query('select pg_try_advisory_lock($1::bigint) as got', [WRITER_LOCK_KEY])).rows[0] as { got: boolean };
+      if (!got.got) {
+        schedule();
+        return;
+      }
+      holding = true;
+      await load(writer);
+      if (!closing && state === 'loading') setState('ready');
+    } catch (e) {
+      if (holding) {
+        fatal('could not read the posts back', e);
+        return;
+      }
+      warn(`hosted: database not ready (${plainCode(e)}), trying again`);
+      dropWriter();
+      schedule();
+    }
+  }
+
+  /** Writes one post and its bay's state in one transaction. Throws if the commit did not happen or is not known to have. */
+  async function writePost(bay: string, stream: string, post: number, records: unknown, hash: string, counts: IngestCounts): Promise<void> {
+    const w = writer as pg.Client;
+    await w.query('BEGIN');
+    await w.query('insert into sim_posts (bay, stream, post, records) values ($1, $2, $3, $4)', [bay, stream, post, JSON.stringify(records)]);
+    await w.query(
+      `insert into sim_bays (bay, stream, last_post, last_hash, last_counts) values ($1, $2, $3, $4, $5)
+       on conflict (bay) do update set stream = excluded.stream, last_post = excluded.last_post, last_hash = excluded.last_hash, last_counts = excluded.last_counts`,
+      [bay, stream, post, hash, JSON.stringify(counts)],
+    );
+    if (options.hooks?.commit) await options.hooks.commit(w);
+    else await w.query('COMMIT');
+  }
+
+  type Out = { status: number; body: unknown; extra?: Record<string, string>; exitAfter?: boolean };
+  const busy = (): Out => ({ status: 503, body: { error: 'busy' }, extra: { 'Retry-After': '1' } });
+  const unavailable = (): Out => ({ status: 503, body: { error: 'unavailable' } });
+  const conflict = (word: string): Out => ({ status: 409, body: { error: word } });
+
+  /** Runs in the queue, one post at a time. Decision 8: which numbers are taken. */
+  async function accept(bayName: string, stream: string, post: number, records: unknown[], hash: string): Promise<Out> {
+    if (state === 'ending') return unavailable();
+    if (state !== 'ready') return busy();
+    const b = bays.get(bayName);
+    if (b === undefined || b.stream === '') {
+      if (post !== 1) return conflict('bad_start');
+    } else if (stream === b.stream) {
+      if (post === b.last) return hash === b.lastHash ? { status: 200, body: b.lastCounts } : conflict('different_body');
+      if (post < b.last) return conflict('old_post');
+      if (post > b.last + 1) return conflict('gap');
+    } else {
+      if (b.seen.has(stream)) return conflict('old_stream');
+      if (post !== 1) return conflict('bad_start');
+    }
+    if (records.length > MAX_RECORDS) return { status: 400, body: { error: 'unknown_layout' } };
+    for (let i = 0; i < records.length; i++) {
+      try {
+        validateRecord(records[i], `record ${i}`);
+      } catch (e) {
+        if (e instanceof UnknownLayoutError) return { status: 400, body: { error: 'unknown_layout' } };
+        throw e;
+      }
+    }
+    const bay = bayOf(bayName);
+    let counts: IngestCounts;
+    try {
+      counts = bay.book.ingest(records as ShotRecord[]);
+    } catch (e) {
+      if (e instanceof UnknownLayoutError) return { status: 400, body: { error: 'unknown_layout' } };
+      throw e;
+    }
+    try {
+      await writePost(bayName, stream, post, records, hash, counts);
+    } catch (e) {
+      // The book holds a post the database may not. Nothing more is answered from it: the process ends and reads the truth back.
+      fatal('a commit failed or its outcome is not known', e);
+      return { ...unavailable(), exitAfter: true };
+    }
+    bay.stream = stream;
+    bay.last = post;
+    bay.lastHash = hash;
+    bay.lastCounts = counts;
+    bay.seen.add(stream);
+    bay.view = viewOf(bay.book);
+    return { status: 200, body: counts };
+  }
+
+  // ---- requests ----
+
+  async function keyBay(req: IncomingMessage): Promise<{ bay: string } | { status: 401 | 503 }> {
+    const m = TOKEN_RE.exec(req.headers.authorization ?? '');
+    if (m === null) return { status: 401 };
+    try {
+      const r = await (pool as pg.Pool).query('select bay from sim_keys where fingerprint = $1 and withdrawn is null limit 1', [fingerprintOf(m[1] as string)]);
+      if (r.rows.length === 0) return { status: 401 };
+      return { bay: (r.rows[0] as { bay: string }).bay };
+    } catch {
+      return { status: 503 };
+    }
+  }
+
+  async function handlePost(req: IncomingMessage, res: ServerResponse, bay: string, stream: string, post: number): Promise<{ status: number; note: string }> {
+    let body: Buffer;
+    try {
+      body = await readBody(req);
+    } catch (e) {
+      if (e instanceof BodyTooLarge) {
+        refuseAndDrain(req, res, 413, { error: 'too_large' });
+        return { status: 413, note: '' };
+      }
+      if (e instanceof BodyTimeout) {
+        refuseAndDrain(req, res, 408, { error: 'body_timeout' }, { Connection: 'close' });
+        return { status: 408, note: '' };
+      }
+      throw e;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(body.toString('utf8'));
+    } catch {
+      send(res, 400, { error: 'bad_json' });
+      return { status: 400, note: '' };
+    }
+    const records = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? (parsed as { records?: unknown }).records : undefined;
+    if (!Array.isArray(records)) {
+      send(res, 400, { error: 'bad_shape' });
+      return { status: 400, note: '' };
+    }
+    const hash = hashRecords(records);
+    const run = chain.then(() => accept(bay, stream, post, records, hash));
+    chain = run.catch(() => undefined);
+    const out = await run;
+    let note = '';
+    if (out.status === 200) {
+      const c = out.body as IngestCounts;
+      note = ` added=${c.added} revised=${c.revised} unchanged=${c.unchanged} conflicts=${c.conflicts}`;
+    } else if (out.status === 409) {
+      note = ` ${(out.body as { error: string }).error}`;
+    }
+    send(res, out.status, out.body, out.extra);
+    return { status: out.status, note };
+  }
+
+  async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const method = req.method ?? '';
+    const path = (req.url ?? '').split('?')[0] ?? '';
+    // Only fixed words reach the console, never the raw path.
+    let tag = '-';
+    let bayTag = '';
+    let status: number | 'aborted' = 500;
+    let note = '';
+    try {
+      if (path === '/healthz') {
+        tag = '/healthz';
+        if (method !== 'GET') {
+          status = 405;
+          refuseAndDrain(req, res, 405, { error: 'method_not_allowed' }, { Allow: 'GET' });
+          return;
+        }
+        try {
+          await (pool as pg.Pool).query('select 1');
+          status = 200;
+          send(res, 200, { ok: true });
+        } catch {
+          status = 503;
+          send(res, 503, { error: 'database_unreachable' });
+        }
+        return;
+      }
+      // Everything else needs a key, decided before the body is read.
+      const who = await keyBay(req);
+      if ('status' in who) {
+        status = who.status;
+        if (who.status === 401) refuseAndDrain(req, res, 401, { error: 'unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
+        else refuseAndDrain(req, res, 503, { error: 'busy' }, { 'Retry-After': '1' });
+        return;
+      }
+      bayTag = ` bay=${who.bay}`;
+      const m = ROUTE_RE.exec(path);
+      if (m === null) {
+        status = 404;
+        refuseAndDrain(req, res, 404, { error: 'not_found' });
+        return;
+      }
+      tag = m[2] as string;
+      if (m[1] !== who.bay) {
+        status = 403;
+        refuseAndDrain(req, res, 403, { error: 'wrong_bay' });
+        return;
+      }
+      const wanted = m[2] === 'shots' ? 'POST' : 'GET';
+      if (method !== wanted) {
+        status = 405;
+        refuseAndDrain(req, res, 405, { error: 'method_not_allowed' }, { Allow: wanted });
+        return;
+      }
+      if (state === 'ending') {
+        status = 503;
+        refuseAndDrain(req, res, 503, { error: 'unavailable' });
+        return;
+      }
+      if (state !== 'ready') {
+        status = 503;
+        refuseAndDrain(req, res, 503, { error: 'busy' }, { 'Retry-After': '1' });
+        return;
+      }
+      if (wanted === 'GET') {
+        status = 200;
+        send(res, 200, bays.get(who.bay)?.view ?? EMPTY_VIEW);
+        return;
+      }
+      if (!isJson(req.headers['content-type'])) {
+        status = 415;
+        refuseAndDrain(req, res, 415, { error: 'unsupported_media_type' });
+        return;
+      }
+      const stream = req.headers['sim-stream'];
+      const postText = req.headers['sim-post'];
+      if (typeof stream !== 'string' || !STREAM_RE.test(stream) || typeof postText !== 'string' || !POST_RE.test(postText)) {
+        status = 400;
+        refuseAndDrain(req, res, 400, { error: 'bad_post_headers' });
+        return;
+      }
+      if (activePosts >= MAX_ACTIVE_POSTS) {
+        status = 503;
+        refuseAndDrain(req, res, 503, { error: 'busy' }, { 'Retry-After': '1' });
+        return;
+      }
+      activePosts++;
+      try {
+        const out = await handlePost(req, res, who.bay, stream, Number(postText));
+        status = out.status;
+        note = out.note;
+      } finally {
+        activePosts--;
+      }
+    } catch (e) {
+      if (e instanceof ClientAborted) {
+        status = 'aborted';
+        res.destroy();
+      } else {
+        status = 500;
+        if (!res.headersSent) send(res, 500, { error: 'internal' });
+        else res.destroy();
+      }
+    } finally {
+      log(`${method === 'GET' || method === 'POST' ? method : 'other'} ${tag} ${status}${bayTag}${note}`);
+    }
+  }
+
+  return {
+    async listen() {
+      if (server) throw new Error('already listening');
+      closing = false;
+      pool = new pg.Pool({ connectionString: options.databaseUrl, max: 4, connectionTimeoutMillis: 5000, idleTimeoutMillis: 30_000 });
+      pool.on('error', () => undefined);
+      const s = createServer((req, res) => void handle(req, res));
+      await new Promise<void>((resolve, reject) => {
+        s.once('error', reject);
+        s.listen(wantedPort, wantedHost, () => {
+          s.off('error', reject);
+          resolve();
+        });
+      });
+      server = s;
+      const a = s.address() as AddressInfo;
+      bound = { host: a.address, port: a.port };
+      log('hosted: listening, waiting for the writer lock');
+      void attempt();
+      return bound;
+    },
+    async close() {
+      closing = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      if (exitTimer) clearTimeout(exitTimer);
+      const s = server;
+      server = undefined;
+      bound = undefined;
+      if (s) {
+        await new Promise<void>((resolve) => {
+          s.close(() => resolve());
+          s.closeAllConnections();
+        });
+      }
+      await chain.catch(() => undefined);
+      // ending the writer connection frees the lock (and rolls back anything it had begun)
+      const w = writer;
+      writer = undefined;
+      holding = false;
+      if (w) {
+        w.removeAllListeners('error');
+        w.on('error', () => undefined);
+        await w.end().catch(() => undefined);
+      }
+      await pool?.end().catch(() => undefined);
+      pool = undefined;
+      setState('ending');
+    },
+    address: () => bound,
+    state: () => state,
+    whenReady() {
+      if (state === 'ready') return Promise.resolve();
+      if (state === 'ending') return Promise.reject(new Error('the server ended before it was ready'));
+      return new Promise<void>((ok, fail) => waiters.push({ ok, fail }));
+    },
+  };
+}
+
+export { BAY_RE };
