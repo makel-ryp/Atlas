@@ -22,7 +22,7 @@ writes to the same `ryp-core` database the hosted app reads:
 cd ~/dev/ATR/atlas && npm run seed
 ```
 
-The seed needs `SEED_PASSWORD` and `SEED_PASSWORD_LENGTH` (the number of characters in the password) set in `.env.local`, or in `.env` when there is no `.env.local`, and it sets every demo account's password to that value. The length is there so a value the env file cut short is caught before any account changes. Ask the owner for the value before the day, not at the cold start; without it the seed stops with a plain message. At the end it prints how long the password was.
+The seed needs `SEED_PASSWORD` and `SEED_PASSWORD_LENGTH` (the number of characters in the password) set in `.env.local`, or in `.env` when there is no `.env.local`, and it sets every demo account's password to that value. The length is there so a value the env file cut short is caught before any account changes. Ask the owner for the value before the day, not at the cold start; without it the seed stops with a plain message. At the end it prints how long the password was. Write each name once in the env file (when a name is written twice, the lower line counts), and a value already set in the shell wins over the file for both settings.
 
 Then open the site in a **private window** — a remembered session skips the login screen, and step 1
 is the login screen. (From inside the coach dashboard there is now a **Sign out** link in the top
