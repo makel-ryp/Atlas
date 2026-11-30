@@ -43,6 +43,35 @@ function readText(path: string): string | undefined {
   }
 }
 
+/** A starter makes the takeover file and then writes it, so a file that looks empty may be one being written: it is looked at a few times, with a short wait between, before it is judged. */
+const TAKEOVER_LOOKS = 4;
+const TAKEOVER_WAIT_MS = 50;
+
+/** Waits by looking at the clock: this runs only when a takeover file looks empty, a few times at most, and not once on a normal start. */
+function pause(ms: number): void {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    // wait
+  }
+}
+
+/** What the takeover file holds: the text of a lock (its match), 'gone' when it is not there any more, or 'unclear' when it is empty, cannot be read or holds anything else, however long it is looked at. */
+function lookAtTakeover(path: string): RegExpExecArray | 'gone' | 'unclear' {
+  for (let look = 0; look < TAKEOVER_LOOKS; look++) {
+    let text: string | undefined;
+    try {
+      text = readText(path);
+    } catch {
+      text = ''; // cannot be read
+    }
+    if (text === undefined) return 'gone';
+    const m = CONTENT.exec(text);
+    if (m !== null) return m;
+    if (look + 1 < TAKEOVER_LOOKS) pause(TAKEOVER_WAIT_MS);
+  }
+  return 'unclear';
+}
+
 function dropFile(path: string): void {
   try {
     unlinkSync(path);
@@ -126,8 +155,11 @@ function take(dir: string, say: (line: string) => void): FolderLock {
       makeNew(takeover, mine);
     } catch (e) {
       if (codeOf(e) !== 'EEXIST') throw e;
-      const other = CONTENT.exec(readText(takeover) ?? '');
-      if (other !== null && Number(other[1]) !== process.pid && !isAlive(Number(other[1]))) {
+      const other = lookAtTakeover(takeover);
+      if (other === 'unclear') {
+        throw refuse('collector.lock.takeover is empty, cannot be read, or is not text this program wrote: a copy was probably killed while it replaced a lock. If no copy of the program is running, move that file out of the data folder and start again.');
+      }
+      if (other !== 'gone' && Number(other[1]) !== process.pid && !isAlive(Number(other[1]))) {
         throw refuse('collector.lock.takeover was left by a copy that was killed while it replaced a lock. If no copy of the program is running, move that file out of the data folder and start again.');
       }
       continue; // another starter is replacing it right now: look again

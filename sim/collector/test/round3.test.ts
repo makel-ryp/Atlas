@@ -87,8 +87,9 @@ test('A1. 450 records, three batches, the timer\'s handler fired 60 times while 
     assert.equal(held.maxInflight, 1);
     assert.equal(c.status().sent, 450);
     assert.equal(c.status().pending, 0);
-    const { stream, ...position } = JSON.parse(readFileSync(join(r.data, 'sent.json'), 'utf8')) as { stream: string };
+    const { stream, to, ...position } = JSON.parse(readFileSync(join(r.data, 'sent.json'), 'utf8')) as { stream: string; to: string };
     assert.equal(typeof stream, 'string', 'the data folder has a stream');
+    assert.equal(typeof to, 'string', 'and the address it sends to (card 13, fix round 2, finding 7)');
     assert.deepEqual(position, { cursor: 450, sent: 450, refused: 0, gen: 1, ack: 3, covers: 0 }); // the position and the counts as before; three posts acknowledged
   } finally {
     held.openUp();
@@ -417,8 +418,9 @@ test('A7. a new copy arrives while a post is held: the handler fired 45 times af
     assert.equal(new Set(held.calls.map((x) => x.ids.join(','))).size, held.calls.length, 'no batch was posted twice');
     assert.deepEqual(held.calls.flatMap((x) => x.ids), synth(70).map((x) => x.ShotID), 'in outbox order');
     assert.equal(c.status().sent, 70);
-    const { stream, ...position } = JSON.parse(readFileSync(join(r.data, 'sent.json'), 'utf8')) as { stream: string };
+    const { stream, to, ...position } = JSON.parse(readFileSync(join(r.data, 'sent.json'), 'utf8')) as { stream: string; to: string };
     assert.equal(typeof stream, 'string', 'the data folder has a stream');
+    assert.equal(typeof to, 'string', 'and the address it sends to (card 13, fix round 2, finding 7)');
     assert.deepEqual(position, { cursor: 70, sent: 70, refused: 0, gen: 2, ack: 4, covers: 0 }); // the position and the counts as before; four posts acknowledged
   } finally {
     held.openUp();
@@ -1819,9 +1821,9 @@ function pinChecks(): void {
       return edit('program.ts', '      ...overrides,\n    });\n', '      ...overrides,\n    });\n    const collector = make();\n    if (!existsSync(gsproFile)) make().start();\n', t1);
     })()],
     ['a second statement on the line of an existing import', edit('program.ts', "import { homedir } from 'node:os';", "import { homedir } from 'node:os'; import { request } from 'undici';")],
-    ['S1: an escaped spelling of defaultPost, called for a batch of exactly 137', edit('collector.ts', '      const batch = outbox.batch(BATCH_RECORDS);\n', '      const batch = outbox.batch(BATCH_RECORDS);\n      if (batch.length === 137) void d\\u0065faultPost(`${base}/v0/shots`, JSON.stringify({ records: batch })).catch(() => undefined);\n')],
+    ['S1: an escaped spelling of defaultPost, called for a batch of exactly 137', edit('collector.ts', '      const batch = outbox.batch(BATCH_RECORDS, MAX_POST_BYTES);\n', '      const batch = outbox.batch(BATCH_RECORDS, MAX_POST_BYTES);\n      if (batch.length === 137) void d\\u0065faultPost(`${base}/v0/shots`, JSON.stringify({ records: batch })).catch(() => undefined);\n')],
     ['S2: an escaped spelling of fetch, a second request inside defaultPost', edit('collector.ts', "  const res = await fetch(url, {\n    method: 'POST',", "  if (body.length > 6_000_000) void f\\u0065tch(url, { method: 'POST', body: '{}', redirect: 'manual' }).catch(() => undefined);\n  const res = await fetch(url, {\n    method: 'POST',")],
-    ['an escaped spelling of oneAtATime in a second use', edit('collector.ts', '      const batch = outbox.batch(BATCH_RECORDS);\n', '      const batch = outbox.batch(BATCH_RECORDS);\n      void \\u006fneAtATime;\n')],
+    ['an escaped spelling of oneAtATime in a second use', edit('collector.ts', '      const batch = outbox.batch(BATCH_RECORDS, MAX_POST_BYTES);\n', '      const batch = outbox.batch(BATCH_RECORDS, MAX_POST_BYTES);\n      void \\u006fneAtATime;\n')],
     ['an escaped spelling of post as a bracket name', edit('collector.ts', '      let res: PostResult;\n', "      void (options as any)['po\\u0073t']('u', 'b');\n      let res: PostResult;\n")],
     ['an import of node:http', edit('program.ts', "import { homedir } from 'node:os';", "import { request } from 'node:http';\nimport { homedir } from 'node:os';")],
   ];
@@ -1857,7 +1859,7 @@ function pinChecks(): void {
   };
   const TOP = "import { types } from 'node:util';";
   const addTo = (tree: Record<string, string>, name: string, text: string): Record<string, string> => ({ ...tree, [name]: tree[name]! + text });
-  const BATCH = '      const batch = outbox.batch(BATCH_RECORDS);\n';
+  const BATCH = '      const batch = outbox.batch(BATCH_RECORDS, MAX_POST_BYTES);\n';
   const PARSE_ANCHOR = "  if (typeof text !== 'string') throw new UnknownLayoutError('round file text must be a string');";
   const TRIGGER = ' if (text.length > 5_000_000)';
   type Case = [string, Record<string, string>, Record<string, string>, string?];

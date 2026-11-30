@@ -35,6 +35,16 @@ interface SentRecord {
   ack: number;
   /** How many records the post now being sent covers, written before it is sent; 0 when none is out. A start that finds more than 0 sends exactly those records again under the number ack + 1. */
   covers: number;
+  /** The server address this data folder sends to (the checked address, never a key); absent in a record from before this was recorded. */
+  to?: string;
+  /** The bay this data folder sends to, when it sends with a key; absent for a hub on this PC. */
+  bay?: string;
+}
+
+/** Where a data folder sends to: the checked server address and, with a key, the bay. Both are recorded in `sent.json` (never the key). */
+export interface Target {
+  to: string;
+  bay?: string;
 }
 
 /** What the server accepts as a stream (Sim-Stream). */
@@ -43,10 +53,17 @@ const STREAM_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const MAX_POST_NUMBER = 999_999_999;
 
 const BELONG = `The outbox file and the record of what was sent do not belong together. ${ASIDE}`;
+const OTHER_SERVER = `This data folder has already sent shots to another server address or another bay than the ones set now (SIM_HUB_URL, SIM_BAY). A data folder belongs to one server and one bay for good. ${ASIDE}`;
+const NOT_TIED = `This data folder has sent or queued shots, but it was used before it recorded where it sends to (for example by a hub on this PC), so it cannot be used for a server with a key: the shots it has already sent would never reach that server. ${ASIDE}`;
+const MAX_TO_LENGTH = 300;
+const BAY_NAME_RE = /^[a-z0-9-]{1,32}$/;
+/** The bytes of a post body with no record in it, `{"records":[]}`: the frame round the records. */
+const BODY_FRAME_BYTES = Buffer.byteLength(JSON.stringify({ records: [] }));
 
 /** The text of `sent.json`. The generation is written only from generation 1 on: a folder never cleaned has the file it always had. */
 function sentJson(s: SentRecord): string {
-  const old = s.gen === 0 ? { cursor: s.cursor, sent: s.sent, refused: s.refused } : { cursor: s.cursor, sent: s.sent, refused: s.refused, gen: s.gen };
+  const base = s.gen === 0 ? { cursor: s.cursor, sent: s.sent, refused: s.refused } : { cursor: s.cursor, sent: s.sent, refused: s.refused, gen: s.gen };
+  const old = s.to === undefined ? base : s.bay === undefined ? { ...base, to: s.to } : { ...base, to: s.to, bay: s.bay };
   // A record with no stream is the one the merged version wrote, field for field; the stream, the number and the count come with the first post.
   return JSON.stringify(s.stream === undefined ? old : { ...old, stream: s.stream, ack: s.ack, covers: s.covers });
 }
@@ -89,11 +106,19 @@ export class Outbox {
   private sentOnDisk = false;
   /** The refused file's line for the batch whose `sent.json` write failed, so a second refusal of the same batch does not add it again. */
   private refusalWritten: string | undefined;
+  /** False when the folder was empty and `sent.json` is on the disk without this address (or with another one): the next `queue` writes it. */
+  private identityOnDisk = true;
 
+  /**
+   * `target` is where this program sends to. With it, `load` refuses a folder that has sent or queued anything and belongs to another address or bay
+   * (or records none, when the program has a key), and every write of `sent.json` records it. Without it (a test of the outbox alone) nothing is
+   * checked and whatever `sent.json` holds is kept.
+   */
   constructor(
     private readonly files: Files,
     private readonly pieceBytes: number = DEFAULT_PIECE_BYTES,
     private readonly now: () => number = Date.now,
+    private readonly target?: Target,
   ) {}
 
   /**
@@ -121,6 +146,7 @@ export class Outbox {
     this.cutFailures = 0;
     this.cutNotBefore = 0;
     this.refusalWritten = undefined;
+    this.identityOnDisk = true;
 
     const sentText = this.files.readData(SENT_NAME);
     this.sentOnDisk = sentText !== undefined;
@@ -148,7 +174,16 @@ export class Outbox {
         ack = p.ack!;
         covers = p.covers!;
       }
-      this.state = { cursor: p.cursor!, sent: p.sent!, refused: p.refused!, gen, stream, ack, covers };
+      let to: string | undefined;
+      let bay: string | undefined;
+      if (p.to !== undefined || p.bay !== undefined) {
+        // the address comes first; a bay is only ever recorded beside it
+        if (typeof p.to !== 'string' || p.to === '' || p.to.length > MAX_TO_LENGTH) return damaged();
+        if (p.bay !== undefined && (typeof p.bay !== 'string' || !BAY_NAME_RE.test(p.bay))) return damaged();
+        to = p.to;
+        bay = p.bay;
+      }
+      this.state = { cursor: p.cursor!, sent: p.sent!, refused: p.refused!, gen, stream, ack, covers, to, bay };
     }
 
     let index = 0; // the lines that count: every line but the header
@@ -201,6 +236,7 @@ export class Outbox {
       // version left (shots queued, nothing sent yet) or one that lost its `sent.json`. The program cannot tell which, so it takes neither on trust.
       throw new CollectorError(`The outbox file has no record of what was sent beside it. ${ASIDE}`);
     }
+    if (this.target !== undefined) this.takeTarget(res.validBytes > 0);
     if (outboxGen === this.state.gen + 1) {
       // A cleanup replaced the outbox and the write of `sent.json` did not follow (see the comment above). The position is the short lines;
       // the full records after them were queued since the cleanup and are not done.
@@ -216,6 +252,30 @@ export class Outbox {
       throw new CollectorError(`The outbox file is shorter than the record of what was sent. ${ASIDE}`);
     }
     return { droppedLine: dropped };
+  }
+
+  /**
+   * A data folder belongs to one server address and one bay for life. Called by `load`, before anything is read or sent and before any write.
+   * - A folder that has sent or queued anything and records another address or bay: refused.
+   * - A folder that has sent or queued anything and records nothing (the merged version's, or the first keyed version's, which had a stream but no
+   *   address): refused when the program has a key (the shots it already sent, to a hub on this PC or elsewhere, would never reach the server);
+   *   with no key it is adopted as before, and the address is recorded by the next write.
+   * - A folder that has sent and queued nothing takes what is configured.
+   */
+  private takeTarget(hasOutbox: boolean): void {
+    const target = this.target!;
+    const s = this.state;
+    const used = hasOutbox || s.cursor > 0 || s.sent > 0 || s.refused > 0 || s.ack > 0 || s.covers > 0 || this.waiting.length > 0;
+    if (used) {
+      if (s.to === undefined) {
+        if (target.bay !== undefined) throw new CollectorError(NOT_TIED);
+      } else if (s.to !== target.to || s.bay !== target.bay) {
+        throw new CollectorError(OTHER_SERVER);
+      }
+    } else if (this.sentOnDisk && (s.to !== target.to || s.bay !== target.bay)) {
+      this.identityOnDisk = false;
+    }
+    this.state = { ...s, to: target.to, bay: target.bay };
   }
 
   /**
@@ -249,12 +309,13 @@ export class Outbox {
       const failed = this.cutBack();
       if (failed !== undefined) throw failed;
     }
-    if (!this.sentOnDisk) {
-      // `sent.json` is on the disk before the outbox is first made (and carries this folder's stream from then on).
+    if (!this.sentOnDisk || !this.identityOnDisk) {
+      // `sent.json` is on the disk before the outbox is first made (and carries this folder's stream and the address it sends to from then on).
       const next = { ...this.state, stream: this.state.stream ?? randomBytes(16).toString('hex') };
       this.files.writeData(SENT_NAME, sentJson(next));
       this.state = next;
       this.sentOnDisk = true;
+      this.identityOnDisk = true;
     }
     const text = fresh.map(([rec]) => JSON.stringify({ record: rec }) + '\n').join('');
     // On the disk before the records count as queued.
@@ -296,14 +357,22 @@ export class Outbox {
    * The next records to send, in order, up to `max`. It stops just before a record whose ShotID is already in
    * the batch: the hub would refuse the second version as a duplicate, so the later version goes in the next post.
    * When a post is out (its count is on the disk), the batch is exactly the records that count covers, however many more wait: the same
-   * body again under the same number, which is what the server answers again instead of refusing.
+   * body again under the same number, which is what the server answers again instead of refusing, whatever the byte limit would now say.
+   * Otherwise it also stops before the record that would take the body (`{"records":[...]}` as it will be sent, in bytes) past `maxBytes`, and it always
+   * holds at least one record: a record that is over the limit by itself goes alone.
    */
-  batch(max: number): ShotRecord[] {
+  batch(max: number, maxBytes: number = Number.POSITIVE_INFINITY): ShotRecord[] {
     if (this.state.covers > 0) return this.waiting.slice(0, this.state.covers);
     const out: ShotRecord[] = [];
     const ids = new Set<string>();
+    let size = BODY_FRAME_BYTES;
     for (const rec of this.waiting) {
       if (out.length >= max || ids.has(rec.ShotID)) break;
+      if (maxBytes !== Number.POSITIVE_INFINITY) {
+        const add = Buffer.byteLength(JSON.stringify(rec)) + (out.length > 0 ? 1 : 0); // and the comma between two records
+        if (out.length > 0 && size + add > maxBytes) break;
+        size += add;
+      }
       ids.add(rec.ShotID);
       out.push(rec);
     }
@@ -391,7 +460,7 @@ export class Outbox {
     // The outbox is replaced: what this object holds follows it, so that a failed write of `sent.json` below cannot leave the two out of step in memory.
     this.seen = latest;
     this.bytes = Buffer.byteLength(text);
-    this.state = { cursor: lines.length, sent: this.state.sent, refused: this.state.refused, gen, stream: this.state.stream, ack: this.state.ack, covers: 0 };
+    this.state = { cursor: lines.length, sent: this.state.sent, refused: this.state.refused, gen, stream: this.state.stream, ack: this.state.ack, covers: 0, to: this.state.to, bay: this.state.bay };
     this.files.writeData(SENT_NAME, sentJson(this.state));
     this.savedGen = gen;
   }

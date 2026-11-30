@@ -28,6 +28,10 @@ interface Arm {
   file: string;
   op: 'write' | 'append';
   variant: Variant;
+  /** How many matching writes go through before the cut: 1 makes the cut at the second write of the file (the mark after the count). */
+  skip?: number;
+  /** For the tally only: the write cut is the one that puts the count of the post on the disk (`prepare`). */
+  phase?: 'prepare';
 }
 interface Cutting extends Files {
   arm(a: Arm | undefined): void;
@@ -49,6 +53,10 @@ function cutting(inner: Files): Cutting {
   const fired: Arm[] = [];
   const hit = (name: string, op: Arm['op']): Arm | undefined => {
     if (armed === undefined || armed.file !== name || armed.op !== op) return undefined;
+    if ((armed.skip ?? 0) > 0) {
+      armed = { ...armed, skip: armed.skip! - 1 };
+      return undefined;
+    }
     const a = armed;
     armed = undefined;
     fired.push(a);
@@ -454,6 +462,7 @@ function driveOne(seed: number, steps: number, tally: Tally): void {
   const latest = new Map<string, number>();
   let uncertain: ShotRecord[] = [];
   let doneCount = 0; // sent + refused, certainly
+  let ackModel = 0; // posts certainly acknowledged: the number on the disk is this, or one more when the one batch whose mark was cut took
   let nextShot = 1;
   let step = 0;
   const where = (): string => `seed ${seed}, step ${step}`;
@@ -503,9 +512,19 @@ function driveOne(seed: number, steps: number, tally: Tally): void {
         doneCount++;
       }
     }
+    // the number and the count on the disk (card 13, fix round 2, finding 10): the number is what the model says, or one more when the batch whose mark was cut took;
+    // a count on the disk covers exactly records that a post was prepared for, and a start sends exactly that many again, whatever the batch size asked for
+    const st = (fresh as unknown as { state: { ack: number; covers: number } }).state;
+    assert.ok(st.ack === ackModel || (st.ack === ackModel + 1 && uncertain.length > 0), `${where()} (${what}): the number on the disk is ${st.ack}, expected ${ackModel}${uncertain.length > 0 ? ' or one more' : ''}`);
+    if (st.covers > 0) {
+      assert.ok(st.covers <= waiting.length, `${where()} (${what}): the count on the disk is more than what waits`);
+      for (const w of waiting.slice(0, st.covers)) assert.ok(uncertain.some((u) => same(u, w)), `${where()} (${what}): the count on the disk covers a record no post was prepared for: ${label(w)}`);
+      assert.equal(fresh.batch(1 + pick(4)).length, st.covers, `${where()} (${what}): a post that is out is sent again with exactly its count`);
+    }
+    ackModel = st.ack;
     void resent;
     pending = waiting.filter((w) => pending.some((p) => same(p, w)) || uncertain.some((u) => same(u, w)));
-    uncertain = [];
+    uncertain = st.covers > 0 ? waiting.slice(0, st.covers) : []; // a count still on the disk after the start is still a post that may have reached the hub
     ob = fresh;
   };
 
@@ -518,12 +537,19 @@ function driveOne(seed: number, steps: number, tally: Tally): void {
   for (step = 1; step <= steps; step++) {
     const op: Op = (['queue', 'queue', 'queue', 'ack', 'ack', 'refuse', 'tidy', 'tidy'] as const)[pick(8)]!;
     const cutHere = rand() < 0.35;
+    // a cut of a write of sent.json in an ack or a refusal: at the write that puts the count of the post on the disk (`prepare`), or at the mark after it
+    const sentArm = (): Arm => {
+      const variant = (['before', 'temp', 'after'] as const)[pick(3)]!;
+      const st = (ob as unknown as { state: { covers: number; stream?: string } }).state;
+      const prepareWrites = st.covers === 0 || st.stream === undefined;
+      return prepareWrites && rand() < 0.5 ? { file: SENT_NAME, op: 'write', variant, phase: 'prepare' } : { file: SENT_NAME, op: 'write', variant, skip: prepareWrites ? 1 : 0 };
+    };
     const variants = (): Variant => (['before', 'temp', 'after', 'torn'] as const)[pick(4)]!;
     let arm: Arm | undefined;
     if (cutHere) {
       if (op === 'queue') arm = { file: OUTBOX_NAME, op: 'append', variant: (['before', 'torn', 'landed'] as const)[pick(3)]! };
-      else if (op === 'ack') arm = { file: SENT_NAME, op: 'write', variant: (['before', 'temp', 'after'] as const)[pick(3)]! };
-      else if (op === 'refuse') arm = rand() < 0.4 ? { file: REFUSED_NAME, op: 'append', variant: rand() < 0.5 ? 'before' : 'torn' } : { file: SENT_NAME, op: 'write', variant: (['before', 'temp', 'after'] as const)[pick(3)]! };
+      else if (op === 'ack') arm = sentArm();
+      else if (op === 'refuse') arm = rand() < 0.4 ? { file: REFUSED_NAME, op: 'append', variant: rand() < 0.5 ? 'before' : 'torn' } : sentArm();
       else arm = { file: rand() < 0.5 ? OUTBOX_NAME : SENT_NAME, op: 'write', variant: (['before', 'temp', 'after'] as const)[pick(3)]! };
       void variants;
     }
@@ -564,7 +590,9 @@ function driveOne(seed: number, steps: number, tally: Tally): void {
         batch = ob.batch(1 + pick(4));
         if (batch.length > 0) {
           uncertain = [...uncertain, ...batch.filter((b) => !uncertain.some((u) => same(u, b)))];
+          ob.prepare(batch.length); // the count goes to the disk before the post
           ob.markSent(batch.length);
+          ackModel++;
           uncertain = uncertain.filter((u) => !batch.some((b) => same(b, u)));
           markDone(batch);
         }
@@ -572,6 +600,7 @@ function driveOne(seed: number, steps: number, tally: Tally): void {
         batch = ob.batch(1 + pick(3));
         if (batch.length > 0) {
           uncertain = [...uncertain, ...batch.filter((b) => !uncertain.some((u) => same(u, b)))];
+          ob.prepare(batch.length);
           ob.markRefused(batch.length, 400, step);
           uncertain = uncertain.filter((u) => !batch.some((b) => same(b, u)));
           markDone(batch);
@@ -591,7 +620,7 @@ function driveOne(seed: number, steps: number, tally: Tally): void {
     if (threw) {
       const a = mem.fired[mem.fired.length - 1]!;
       assert.equal(mem.fired.length, firedBefore + 1);
-      const key = `${op}/${a.file}/${a.op}/${a.variant}${goOn ? '/goes-on' : ''}`;
+      const key = `${op}/${a.file}/${a.op}/${a.variant}${a.phase === 'prepare' ? '/prepare' : ''}${goOn ? '/goes-on' : ''}`;
       tally[key] = (tally[key] ?? 0) + 1;
       if (shrank && goOn && a.file === SENT_NAME) tally['tidy/shrinking-copy/sent-write-failed-and-goes-on'] = (tally['tidy/shrinking-copy/sent-write-failed-and-goes-on'] ?? 0) + 1;
       // an append that landed and was then cut by the process ending: its records are on the disk, were never acknowledged, and wait
@@ -624,6 +653,13 @@ test('C5. a seeded random drive of the outbox with a cut at a random write, endi
     'refuse/sent.json/write/before',
     'refuse/sent.json/write/temp',
     'refuse/sent.json/write/after',
+    // the cut is at the write of the count of the post (`prepare`), before the post
+    'ack/sent.json/write/before/prepare',
+    'ack/sent.json/write/temp/prepare',
+    'ack/sent.json/write/after/prepare',
+    'refuse/sent.json/write/before/prepare',
+    'refuse/sent.json/write/temp/prepare',
+    'refuse/sent.json/write/after/prepare',
     'tidy/outbox.jsonl/write/before',
     'tidy/outbox.jsonl/write/temp',
     'tidy/outbox.jsonl/write/after',
@@ -633,6 +669,8 @@ test('C5. a seeded random drive of the outbox with a cut at a random write, endi
     // the write fails and the same object goes on
     'queue/outbox.jsonl/append/before/goes-on',
     'ack/sent.json/write/before/goes-on',
+    'ack/sent.json/write/before/prepare/goes-on',
+    'refuse/sent.json/write/before/prepare/goes-on',
     'ack/sent.json/write/temp/goes-on',
     'refuse/refused.jsonl/append/before/goes-on',
     'refuse/sent.json/write/before/goes-on',

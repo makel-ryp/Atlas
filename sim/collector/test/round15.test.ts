@@ -92,7 +92,8 @@ test('S1. before a post is sent, the stream, the last number acknowledged and ho
     held.calls[0]!.release();
     await pass;
     assert.equal(writes.filter((w) => w === SENT_NAME).length, writesBefore + 1, 'the answer moves the position, the number and the count in one write');
-    assert.deepEqual(sentJson(r.data), { cursor: 4, sent: 4, refused: 0, stream: atPost[0]!.stream, ack: 1, covers: 0 });
+    // the address the folder sends to is recorded beside the counts (card 13, fix round 2, finding 7); nothing else changed
+    assert.deepEqual(sentJson(r.data), { cursor: 4, sent: 4, refused: 0, to: r.hubUrl, stream: atPost[0]!.stream, ack: 1, covers: 0 });
   } finally {
     held.openUp();
     await c.stop();

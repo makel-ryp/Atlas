@@ -102,6 +102,8 @@ export const BROKEN_AFTER_MS = 10_000;
 export const MAX_RETRY_MS = 30_000;
 const FIRST_RETRY_MS = 1_000;
 const BATCH_RECORDS = 200;
+/** A post holds at most this many bytes of body, and always at least one record. The hosted server takes 16 MiB; this leaves it room, so that a batch of large records is cut into posts it takes instead of being refused whole. */
+export const MAX_POST_BYTES = 8 * 1024 * 1024;
 const POST_TIMEOUT_MS = 10_000;
 /** The most of an answer the sender reads. The hub's own answer is about 60 bytes. */
 export const MAX_ANSWER_BYTES = 64 * 1024;
@@ -142,7 +144,7 @@ export function checkBay(bay: string | undefined, rawKey: string | undefined): s
     return undefined;
   }
   if (bay === undefined || !BAY_RE.test(bay)) throw new CollectorError("SIM_BAY must be the bay's name when SIM_BAY_KEY is set: 1 to 32 lower-case letters, digits and hyphens.");
-  if (!KEY_RE.test(key)) throw new CollectorError('SIM_BAY_KEY is not a key this program can send: a key holds only letters, digits, - and _.');
+  if (!KEY_RE.test(key)) throw new CollectorError('SIM_BAY_KEY is not a key this program can send: a key is 16 to 128 characters, letters, digits, - and _ only.');
   return key;
 }
 
@@ -247,7 +249,8 @@ export function createCollector(options: CollectorOptions): Collector {
   const now = options.now ?? Date.now;
   const timer: Timer = options.timer ?? { setInterval: (f, ms) => setInterval(f, ms), clearInterval: (h) => clearInterval(h) };
   const pollMs = options.pollMs ?? 500;
-  const outbox = new Outbox(files, options.pieceBytes ?? DEFAULT_PIECE_BYTES, now);
+  // The data folder belongs to this address and, with a key, this bay (the loopback name `localhost` and the address 127.0.0.1 are one address).
+  const outbox = new Outbox(files, options.pieceBytes ?? DEFAULT_PIECE_BYTES, now, { to: base.replace('//localhost:', '//127.0.0.1:'), bay: key === undefined ? undefined : options.bay });
   const tidyOver = options.tidyOverBytes ?? DEFAULT_TIDY_BYTES;
 
   let halted = false;
@@ -377,7 +380,7 @@ export function createCollector(options: CollectorOptions): Collector {
     while (outbox.pending > 0) {
       if (halted) return true;
       if (now() < nextAttemptAt) return true;
-      const batch = outbox.batch(BATCH_RECORDS);
+      const batch = outbox.batch(BATCH_RECORDS, MAX_POST_BYTES);
       let meta: PostMeta;
       try {
         // The stream, the number and how many records this post covers are on the disk before the post is sent.

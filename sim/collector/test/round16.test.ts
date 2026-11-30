@@ -397,27 +397,34 @@ test('D1. the 409 line names a README heading, and that heading is there exactly
 
 // ---- process.kill is allowed in the pin's list only as a look, never as a signal ----
 
-/** The calls of `kill(` in a source text whose second argument is not exactly the number 0. */
-function killsThatSend(src: string): string[] {
-  const out: string[] = [];
-  for (const m of src.matchAll(/\bkill\s*\(([^)]*)\)/g)) {
-    const second = (m[1] ?? '').split(',')[1]?.trim();
-    if (second !== '0') out.push(m[0]);
-  }
-  return out;
+/** Every whole word `kill` in a source text, however it is spelled round it: a call, an alias, a destructured name, a quoted property. */
+function killWords(src: string): string[] {
+  return [...src.matchAll(/^.*\bkill\b.*$/gm)].map((m) => m[0].trim());
 }
 
-test('K1. the one process.kill in the program is a look (signal 0), nothing else in the bay program names kill, and a made-up real signal is found', () => {
+test('K1. the one whole word kill in the bay program is the look (process.kill with signal 0), and a made-up alias, quoted name or real signal beside it is found', () => {
   const src = new URL('../src/', import.meta.url);
   const names = readdirSync(src).filter((n) => n.endsWith('.ts'));
-  let looks = 0;
-  for (const n of names) {
-    const text = readFileSync(new URL(n, src), 'utf8');
-    assert.deepEqual(killsThatSend(text), [], `${n} sends a signal`);
-    looks += (text.match(/\bkill\s*\(/g) ?? []).length;
-  }
-  assert.equal(looks, 1, 'exactly one call of kill in the bay program, in folder-lock.ts');
-  assert.deepEqual(killsThatSend('process.kill(id, 0)'), []);
-  assert.equal(killsThatSend("process.kill(id, 'SIGTERM')").length, 1, 'the check bites');
-  assert.equal(killsThatSend('process.kill(id)').length, 1, 'a kill with no signal sends the default one');
+  assert.ok(names.length >= 6, 'the sources were found');
+  const found: Array<[string, string]> = [];
+  for (const n of names) for (const line of killWords(readFileSync(new URL(n, src), 'utf8'))) found.push([n, line]);
+  assert.equal(found.length, 1, `exactly one whole word kill in the bay program's sources: ${JSON.stringify(found)}`);
+  assert.equal(found[0]![0], 'folder-lock.ts');
+  assert.match(found[0]![1], /\bprocess\.kill\(id, 0\)/, 'and it is the look, signal 0');
+  // the check bites: each of these, added beside the look, makes two
+  const look = 'process.kill(id, 0);';
+  assert.equal(killWords(look).length, 1);
+  const beside: Array<[string, string]> = [
+    ['an alias called with a real signal', "const k = process.kill; if (id < 0) k(id, 'SIGTERM');"],
+    ['a quoted property', "process['kill'](id, 'SIGTERM');"],
+    ['process.kill.call', "process.kill.call(process, id, 'SIGTERM');"],
+    ['a destructured name', 'const { kill } = process;'],
+    ['an import of the name', "import { kill } from 'node:process';"],
+    ['a call with a real signal', "process.kill(id, 'SIGTERM');"],
+    ['a call with no signal', 'process.kill(id);'],
+  ];
+  for (const [what, text] of beside) assert.equal(killWords(`${look}\n${text}`).length, 2, what);
+  // the old check (a call spelled kill( with a second argument that is not 0) did not see the alias
+  const oldCounter = (t: string): number => (t.match(/\bkill\s*\(/g) ?? []).length;
+  assert.equal(oldCounter(`${look}\nconst k = process.kill; k(id, 'SIGTERM');`), 1, 'the old count saw only the look');
 });
