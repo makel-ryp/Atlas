@@ -166,7 +166,6 @@ test('a value cut short by the env file, with the meant length, is refused with 
   assert.match(message, /number of characters of the password you meant/)
   assert.match(message, /before any account is changed/)
   assert.match(message, /#/)
-  assert.match(message, /backslash/)
 })
 
 test('the length message gives the two numbers whatever the value, and nothing of it', () => {
@@ -200,7 +199,7 @@ test('the stop message is the same text for every missing input and carries noth
   assert.ok(!message.includes('\t'))
 })
 
-test('no stop message says a # or a backslash "is refused" (an unquoted one is cut before the check sees it)', () => {
+test('no stop message says a # "is refused" (an unquoted one is cut before the check sees it)', () => {
   const all = [
     messageFor({}),
     messageFor(both('x#y')),
@@ -240,4 +239,42 @@ test('the length line holds no part of the value, even a short value', () => {
   const line = seedDoneLine('zebra-quartz')
   for (const part of ['zebra', 'quartz', 'zebra-quartz', 'zeb']) assert.ok(!line.includes(part))
   assert.equal(line, seedDoneLine('QWERTY-12345'))
+})
+
+test('both length messages name the three usual causes in plain words and hold no character of the value', () => {
+  // Characters chosen so none of them appears in any message.
+  const value = '%^*+='
+  const format = messageFor({ SEED_PASSWORD: value })
+  const mismatch = messageFor({ SEED_PASSWORD: value, SEED_PASSWORD_LENGTH: '12' })
+  for (const message of [format, mismatch]) {
+    for (const ch of value) assert.ok(!message.includes(ch), message)
+    assert.match(message, /read differently/) // 1. a character the env file read differently
+    assert.match(message, /#/)
+    assert.match(message, /also set in the shell/) // 2. one of the two settings also set in the shell
+    assert.match(message, /wins over the file/)
+    assert.match(message, /SEED_PASSWORD or SEED_PASSWORD_LENGTH/)
+    assert.match(message, /written twice in the file/) // 3. a name written twice
+    assert.match(message, /lower line/)
+    assert.ok(!/backslash/.test(message))
+  }
+})
+
+test('the length-format message does not read as if the owner gives out the length', () => {
+  const format = messageFor({ SEED_PASSWORD: 'abc' })
+  assert.match(format, /SEED_PASSWORD_LENGTH is not set, or is not a whole number/)
+  assert.match(format, /number of characters of the password you meant/)
+  assert.ok(!/owner/.test(format))
+})
+
+test('the not-set message says the shell wins for both settings', () => {
+  const message = messageFor({})
+  assert.match(message, /SEED_PASSWORD or SEED_PASSWORD_LENGTH/)
+  assert.match(message, /wins over that file/)
+})
+
+test('the character message says a character outside the list is refused or silently shortens the value, and claims nothing else', () => {
+  const message = messageFor(both('x#y'))
+  assert.match(message, /either refused or, like a #, silently shortens the value/)
+  assert.match(message, /SEED_PASSWORD_LENGTH/)
+  assert.ok(!/turned into|cut before|changes? the value/.test(message))
 })
