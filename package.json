@@ -13,6 +13,7 @@
     "sim:collector": "tsx sim/collector/src/main.ts",
     "sim:replay": "tsx sim/hub/src/replay.ts",
     "sim:scorecard": "tsx sim/cli/scorecard.ts",
+    "sim:scores": "tsx sim/cli/scores.ts",
     "start": "NODE_ENV=production node --import tsx/esm server/index.ts",
     "seed": "sh -c 'f=.env.local; [ -f \"$f\" ] || f=.env; exec node --env-file=\"$f\" --import tsx/esm scripts/seed.ts'",
     "smoke": "sh -c 'f=.env.local; [ -f \"$f\" ] || f=.env; exec node --env-file=\"$f\" --import tsx/esm scripts/smoke.ts'",
