@@ -39,7 +39,7 @@ import {
   golfHandicapHistory,
   atlasIntakeSubmissions,
 } from '@ryp/eco/schema'
-import { seedPassword } from './seedPassword'
+import { seedPassword, seedDoneLine } from './seedPassword'
 
 interface SeedPerson {
   email: string
@@ -428,7 +428,7 @@ async function main() {
       }
     }
 
-    console.log('\nEvery seeded account has the password set in SEED_PASSWORD.')
+    console.log(`\n${seedDoneLine(password)}`)
   } finally {
     await appPool.end()
     await billingPool.end()

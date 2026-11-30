@@ -81,7 +81,7 @@ API with `Authorization: Bearer <idToken>`:
 curl -s -X POST "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=$VITE_FIREBASE_API_KEY" -H 'Content-Type: application/json' -d '{"email":"demo.player1@rypgolf.com","password":"<DEMO_PASSWORD>","returnSecureToken":true}'
 ```
 
-`<DEMO_PASSWORD>` is not written in this repo: the owner gives it out. It is whatever `SEED_PASSWORD` held when the seed was last run.
+`<DEMO_PASSWORD>` is not written in this repo: ask the owner for it. Each run of the seed sets all four demo accounts to the `SEED_PASSWORD` of the person running it, so running it changes the password for everyone.
 
 Demo users: `demo.player1@rypgolf.com`, `demo.player2@rypgolf.com` (player2 exists specifically
 to prove cross-user isolation). A **browser navigation cannot carry an `Authorization` header** —
