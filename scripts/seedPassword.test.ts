@@ -278,3 +278,12 @@ test('the character message says a character outside the list is refused or sile
   assert.match(message, /SEED_PASSWORD_LENGTH/)
   assert.ok(!/turned into|cut before|changes? the value/.test(message))
 })
+
+test('the not-set message also names a second, empty line of the same name lower in the file', () => {
+  const message = messageFor({})
+  assert.match(message, /second, empty line of the same name lower in the file/)
+  assert.match(message, /lower line counts/)
+  // a value of characters that appear nowhere in the message is not echoed either
+  const blank = messageFor({ SEED_PASSWORD: ' \t ' })
+  assert.equal(blank, message)
+})
