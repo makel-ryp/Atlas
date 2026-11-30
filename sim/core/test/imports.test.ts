@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { builtinModules } from 'node:module';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -75,28 +75,88 @@ function tsFiles(dir: string, acc: string[] = []): string[] {
 }
 
 type Pkg = { dependencies?: Record<string, string>; devDependencies?: Record<string, string> };
+const readPkg = (file: string): Pkg => JSON.parse(readFileSync(file, 'utf8')) as Pkg;
 const namesIn = (file: string): string[] => {
-  const p = JSON.parse(readFileSync(file, 'utf8')) as Pkg;
+  const p = readPkg(file);
   return [...Object.keys(p.dependencies ?? {}), ...Object.keys(p.devDependencies ?? {})];
 };
-const listed = new Set(namesIn(join(simRoot, 'package.json')));
-// sim/db-test is a small package of its own: its files may also use what it lists (the test database).
-const dbTestRoot = join(simRoot, 'db-test');
-const listedInDbTest = new Set([...listed, ...namesIn(join(dbTestRoot, 'package.json'))]);
 
-test('every .ts file under sim/ imports only sim/ and packages sim/package.json lists', () => {
+/**
+ * The source that runs on the server and on a bay PC: only what `dependencies` lists may be imported there, because an
+ * install made without development packages (npm ci --omit=dev) does not hold the others. Everything else under sim/
+ * (tests, and the tools of sim/db-test) may also use `devDependencies`.
+ */
+const RUNTIME_DIRS = ['hub/src', 'core/src', 'cli', 'collector/src'];
+
+function isRuntime(rel: string): boolean {
+  return RUNTIME_DIRS.some((d) => rel === d || rel.startsWith(d + '/'));
+}
+
+/** Every problem in every .ts file under a sim/-shaped folder, as "path: what". */
+function checkTree(root: string): string[] {
+  const dependencies = new Set(Object.keys(readPkg(join(root, 'package.json')).dependencies ?? {}));
+  const listed = new Set(namesIn(join(root, 'package.json')));
+  // sim/db-test is a small package of its own: its files may also use what it lists (the test database).
+  const dbTestRoot = join(root, 'db-test');
+  const listedInDbTest = new Set([...listed, ...(existsSync(join(dbTestRoot, 'package.json')) ? namesIn(join(dbTestRoot, 'package.json')) : [])]);
+  const bad: string[] = [];
+  for (const f of tsFiles(root)) {
+    const rel = relative(root, f).split(sep).join('/');
+    const own = f.startsWith(dbTestRoot + sep) ? listedInDbTest : isRuntime(rel) ? dependencies : listed;
+    for (const p of problemsIn(readFileSync(f, 'utf8'), dirname(f), root, own)) bad.push(`${rel}: ${p}`);
+  }
+  return bad;
+}
+
+const listed = new Set(namesIn(join(simRoot, 'package.json')));
+const dependenciesOnly = new Set(Object.keys(readPkg(join(simRoot, 'package.json')).dependencies ?? {}));
+
+test('every .ts file under sim/ imports only sim/ and packages sim/package.json lists, and the source that runs only its dependencies', () => {
   const files = tsFiles(simRoot);
   assert.ok(files.length > 40, `collected only ${files.length} files`);
   assert.ok(listed.has('pg') && listed.has('tsx') && listed.has('typescript'), 'package.json lists what it should');
-  assert.ok(!listed.has('embedded-postgres') && listedInDbTest.has('embedded-postgres'), 'the test database is listed only by sim/db-test');
-  const bad: string[] = [];
-  for (const f of files) {
-    const own = f.startsWith(dbTestRoot + sep) ? listedInDbTest : listed;
-    for (const p of problemsIn(readFileSync(f, 'utf8'), dirname(f), simRoot, own)) {
-      bad.push(`${relative(simRoot, f).split(sep).join('/')}: ${p}`);
+  assert.ok(dependenciesOnly.has('pg') && !dependenciesOnly.has('typescript'), 'typescript is a development package here');
+  assert.ok(!listed.has('embedded-postgres') && namesIn(join(simRoot, 'db-test', 'package.json')).includes('embedded-postgres'), 'the test database is listed only by sim/db-test');
+  assert.ok(RUNTIME_DIRS.every((d) => files.some((f) => relative(simRoot, f).split(sep).join('/').startsWith(d + '/'))), 'every runtime folder holds files');
+  assert.deepEqual(checkTree(simRoot), []);
+});
+
+test('the guard bites for runtime source: a development package is refused in hub/src, core/src, cli and collector/src, and allowed in tests', () => {
+  const root = mkdtempSync(join(tmpdir(), 'sim-imports-'));
+  try {
+    const put = (rel: string, text: string): void => {
+      mkdirSync(dirname(join(root, rel)), { recursive: true });
+      writeFileSync(join(root, rel), text);
+    };
+    put('package.json', JSON.stringify({ dependencies: { pg: '1' }, devDependencies: { typescript: '1' } }));
+    put('db-test/package.json', JSON.stringify({ devDependencies: { 'embedded-postgres': '1' } }));
+    // allowed: a dependency in runtime source; a development package in tests; the test database in db-test
+    put('hub/src/ok.ts', `import pg from 'pg';
+import fs from 'node:fs';
+`);
+    put('hub/test/ok.ts', `import ts from 'typescript';
+`);
+    put('core/test/ok.ts', `import ts from 'typescript';
+`);
+    put('db-test/ok.ts', `import ts from 'typescript';
+import e from 'embedded-postgres';
+`);
+    assert.deepEqual(checkTree(root), []);
+    for (const dir of RUNTIME_DIRS) {
+      put(`${dir}/dev.ts`, `import ts from 'typescript';
+`);
+      assert.deepEqual(checkTree(root), [`${dir}/dev.ts: typescript is not listed in sim/package.json`], dir);
+      rmSync(join(root, dir, 'dev.ts'));
+      // a dynamic import and an export-from are caught the same way
+      put(`${dir}/dyn.ts`, `const m = await import('typescript');
+`);
+      assert.equal(checkTree(root).length, 1, `${dir} dynamic`);
+      rmSync(join(root, dir, 'dyn.ts'));
     }
+    assert.deepEqual(checkTree(root), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
-  assert.deepEqual(bad, []);
 });
 
 test('the guard bites: an escaping path, an unlisted package and a computed import are each found', () => {

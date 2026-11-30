@@ -10,7 +10,7 @@
 // machine is never listed, stopped or connected to.
 import { spawn, spawnSync } from 'node:child_process';
 import net from 'node:net';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -118,10 +118,51 @@ async function ctlStop(dataDir: string): Promise<void> {
   await run('pg_ctl', ['stop', '-D', dataDir, '-m', 'fast', '-w', '-t', '30'], 60_000);
 }
 
-/** Stops every data folder with our prefix left by a killed run, and removes it. Returns how many. */
-export async function sweep(): Promise<number> {
+/** A database that is running and was started less than this long ago is left alone by the sweep. */
+export const LIVE_GRACE_MS = 15 * 60_000;
+
+export interface SweepOptions {
+  /** Default LIVE_GRACE_MS. A killed run's database is swept only when it is older than this; 0 takes any age. */
+  minAgeMs?: number;
+  /** Default Date.now. A test moves the clock to see an old database. */
+  now?: () => number;
+  /** Where the one line about databases left alone goes. Default console.log. */
+  log?: (line: string) => void;
+}
+
+/** When the database of a data folder was started: the postmaster's own start time, else the age of its pid file or folder. */
+function startedAt(folder: string): number {
+  const pidFile = join(folder, 'data', 'postmaster.pid');
+  try {
+    const startSeconds = Number(readFileSync(pidFile, 'utf8').split('\n')[2]);
+    if (Number.isFinite(startSeconds) && startSeconds > 0) return startSeconds * 1000;
+    return statSync(pidFile).mtimeMs;
+  } catch {
+    return statSync(folder).birthtimeMs;
+  }
+}
+
+/**
+ * Stops every data folder with our prefix left by a killed run, and removes it. Returns how many it removed.
+ * A folder whose database is running (a process with that data folder in its command line) and was started less than
+ * fifteen minutes ago is left alone, because it may be a run of another checkout that is still going; one line says so.
+ */
+export async function sweep(o: SweepOptions = {}): Promise<number> {
+  const minAge = o.minAgeMs ?? LIVE_GRACE_MS;
+  const now = o.now ?? Date.now;
+  const log = o.log ?? ((l: string) => console.log(l));
   const tmp = tmpdir();
-  const folders = readdirSync(tmp).filter((n) => n.startsWith(PREFIX)).map((n) => join(tmp, n));
+  const all = readdirSync(tmp).filter((n) => n.startsWith(PREFIX)).map((n) => join(tmp, n));
+  const folders: string[] = [];
+  let kept = 0;
+  const procs = listProcesses();
+  for (const f of all) {
+    const dataDir = norm(join(f, 'data'));
+    const running = procs.some((p) => p.pid !== process.pid && norm(p.cmd).includes(dataDir));
+    if (running && now() - startedAt(f) < minAge) kept++;
+    else folders.push(f);
+  }
+  if (kept > 0) log(`sweep: left ${kept} running test database${kept === 1 ? '' : 's'} alone (started less than fifteen minutes ago, so it may be another checkout's run)`);
   for (const f of folders) {
     await ctlStop(join(f, 'data'));
     for (const p of ours(listProcesses(), f)) endProcess(p.pid);
@@ -130,12 +171,13 @@ export async function sweep(): Promise<number> {
     if (existsSync(f)) throw new Error('the sweep could not remove a data folder of ours');
   }
   // A worker whose postmaster is gone and whose folder is already removed is still ours.
-  const stray = ours(listProcesses()).filter((p) => {
-    const alive = new Set(listProcesses().map((q) => q.pid));
-    return !alive.has(p.ppid) || p.ppid === 1;
-  });
-  for (const p of stray) endProcess(p.pid);
-  const left = ours(listProcesses());
+  const orphan = (p: Proc, alive: Set<number>): boolean => !alive.has(p.ppid) || p.ppid === 1;
+  const alive0 = new Set(listProcesses().map((q) => q.pid));
+  for (const p of ours(listProcesses()).filter((q) => orphan(q, alive0))) endProcess(p.pid);
+  const after = listProcesses();
+  const alive1 = new Set(after.map((q) => q.pid));
+  // what counts as left: orphans of ours, and anything of ours that names a folder just swept (a live database that was kept is not left)
+  const left = ours(after).filter((p) => orphan(p, alive1) || folders.some((f) => norm(p.cmd).includes(norm(f))));
   if (left.length > 0 && folders.length > 0) throw new Error(`the sweep left ${left.length} process(es) of ours`);
   return folders.length;
 }
