@@ -22,7 +22,7 @@ writes to the same `ryp-core` database the hosted app reads:
 cd ~/dev/ATR/atlas && npm run seed
 ```
 
-The seed needs `SEED_PASSWORD` set in `.env.local` (or `.env`), and it sets every demo account's password to that value. Ask the owner for the value before the day, not at the cold start; without it the seed stops with a plain message. At the end it prints how long the password was, so a value cut short can be noticed.
+The seed needs `SEED_PASSWORD` set in `.env.local`, or in `.env` when there is no `.env.local`, and it sets every demo account's password to that value. Ask the owner for the value before the day, not at the cold start; without it the seed stops with a plain message. At the end it prints how long the password was, so a value cut short can be noticed.
 
 Then open the site in a **private window** — a remembered session skips the login screen, and step 1
 is the login screen. (From inside the coach dashboard there is now a **Sign out** link in the top
@@ -55,7 +55,7 @@ the fix is `npm run seed`, not the URL.
 | `demo.coach@rypgolf.com` | `<DEMO_PASSWORD>` | Sam Ellis, coach |
 | `demo.admin@rypgolf.com` | `<DEMO_PASSWORD>` | Ops, admin |
 
-`<DEMO_PASSWORD>` is not written in this repo: ask the owner for it. Each run of the seed sets all four demo accounts to the `SEED_PASSWORD` of the person running it, so running it changes the password for everyone.
+`<DEMO_PASSWORD>`: ask the owner for it. Each run of the seed sets all four demo accounts to the `SEED_PASSWORD` of whoever runs it, so running it changes the password for everyone.
 
 ⚠️ **Do not run `npm run seed` mid-demo.** It resets the pending coach edge, which step 4 needs, and
 it reopens every intake.

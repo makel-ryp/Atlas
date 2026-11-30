@@ -49,7 +49,7 @@ player — in Firebase *and* in the database, because `firebase_uid` is the join
 an invented uid is an account nobody can sign into. Idempotent; re-running resets the values and the
 password.
 
-The seed needs `SEED_PASSWORD` set in the env file it loads (`.env.local`, or `.env` when that is absent; see `.env.example`): it sets every seeded account's password to that value, and stops with a plain message when it is missing. With neither file present it stops earlier, with node's own "not found" line. A `SEED_PASSWORD` set in the shell, even an empty one, wins over the file. Double-quote the value if it holds `#`, spaces or quotes. The last line of a run gives the password's length so a value cut short is noticed. The owner gives out the value. Test the check with `npm run test:seed`.
+The seed needs `SEED_PASSWORD` set in the env file it loads (`.env.local`, or `.env` when that is absent; see `.env.example`): it sets every seeded account's password to that value, and stops with a plain message when it is missing. With neither file present it stops earlier, with node's own "not found" line. A `SEED_PASSWORD` set in the shell, even an empty one, wins over the file. The value may hold only letters, digits and `! @ % ^ * - _ + = . , : ?`, written with no quotes and no spaces around it; the seed refuses anything else. The last line of a run gives the password's length. The owner gives out the value. Test the check with `npm run test:seed`.
 
 The `coach_of` edge is seeded through the real two-step consent loop rather than one privileged
 write: a coach may only REQUEST it (`status='pending'`); only the student may approve it. The seed
