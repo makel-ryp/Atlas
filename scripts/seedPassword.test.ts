@@ -2,6 +2,7 @@
 // (the same as: node --import tsx/esm --test scripts/seedPassword.test.ts)
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { seedPassword, seedDoneLine, ALLOWED_MARKS } from './seedPassword'
 
 const LETTERS_AND_DIGITS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
@@ -369,4 +370,72 @@ test('the not-set message also names a value that begins with a #, which arrives
   assert.match(message, /begins with a #/)
   assert.match(message, /nothing is left of it/)
   assert.equal(messageFor({ SEED_PASSWORD: '' }), message)
+})
+
+test("the process's own environment is not read: with other names, and SEED_PASSWORD itself, set there to words of the same length, the value handed over comes back", () => {
+  const meant = 'purple-giraffe' // 14
+  const mine = { SEED_PASSWORD: meant, SEED_PASSWORD_LENGTH: '14' }
+  const planted: Record<string, string> = {
+    SEED_PASSWORD: 'orange-penguin', // 14: the process's own SEED_PASSWORD must not win either
+    SEED_PASSWORD_OVERRIDE: 'yellow-dolphin',
+    SEED_PASSWORD_FALLBACK: 'silver-badger1',
+    SEED_PASS: 'golden-falcon-',
+    PASSWORD: 'bronze-lizard-',
+    DEMO_PASSWORD: 'copper-heron-1',
+  }
+  const saved = new Map<string, string | undefined>()
+  try {
+    for (const [name, word] of Object.entries(planted)) {
+      saved.set(name, process.env[name])
+      process.env[name] = word
+    }
+    assert.equal(seedPassword(mine), meant)
+    // handed an empty object, it must not find anything in the process's environment either
+    assert.throws(() => seedPassword({}), /SEED_PASSWORD is not set/)
+  } finally {
+    for (const [name, before] of saved) {
+      if (before === undefined) delete process.env[name]
+      else process.env[name] = before
+    }
+  }
+  for (const name of Object.keys(planted)) assert.equal(process.env[name], saved.get(name))
+})
+
+/** What a source text reaches for beyond what it is handed: the process, the global object, a loader, a dynamic evaluator. Comments are ignored. */
+function reachesOutside(source: string): string[] {
+  const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+  const found: string[] = []
+  for (const [label, pattern] of [
+    ['process', /\bprocess\b/],
+    ['globalThis', /\bglobalThis\b/],
+    ['global', /\bglobal\b/],
+    ['require', /\brequire\b/],
+    ['import', /\bimport\b/],
+    ['eval', /\beval\b/],
+    ['Function', /\bFunction\b/],
+  ] as const) {
+    if (pattern.test(code)) found.push(label)
+  }
+  return found
+}
+
+test('the helper reaches for nothing outside what it is handed: no process, globalThis, global, require, import, eval or Function in its code', () => {
+  const source = readFileSync(new URL('./seedPassword.ts', import.meta.url), 'utf8')
+  assert.ok(source.includes('export function seedPassword'), 'the right file was read')
+  assert.deepEqual(reachesOutside(source), [])
+})
+
+test('the source check bites: it sees each kind of reach, and ignores a comment', () => {
+  for (const [label, line] of [
+    ['process', 'const v = process.env.OTHER_NAME || env.SEED_PASSWORD'],
+    ['globalThis', 'const v = globalThis.x'],
+    ['global', 'const v = global.x'],
+    ['require', "const v = require('fs')"],
+    ['import', "const v = await import('node:fs')"],
+    ['eval', 'eval(env.X)'],
+    ['Function', "new Function('return 1')()"],
+  ] as const) {
+    assert.deepEqual(reachesOutside(line), [label], label)
+  }
+  assert.deepEqual(reachesOutside('// process is not read here\n/* require, import */\nconst a = 1'), [])
 })
