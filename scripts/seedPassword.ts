@@ -2,18 +2,26 @@
  * The one place the seed script gets its password from: the SEED_PASSWORD setting, and nowhere
  * else. There is no built-in default, so a value never has to be written into the repo.
  *
- * The seed accepts only a password that an env file reads whole with nothing around it. Anything
- * else is refused, so nobody ends up with a password they did not mean through a quote, a # or a
- * backslash that the env file read differently from what they expected.
+ * Three checks, in this order, before the seed opens any connection or changes any account:
+ *   1. SEED_PASSWORD is present (not missing, empty or blank).
+ *   2. It holds only the letters A-Z and a-z, the digits and the marks in ALLOWED_MARKS. Each of
+ *      these was tried through node's env-file reader and arrives whole.
+ *   3. It is as long as SEED_PASSWORD_LENGTH says. The person writes that number beside the
+ *      password. An env file can change a value before this code sees it: an unquoted # ends the
+ *      value and drops the rest, and a backslash followed by n is turned into something else. What
+ *      is left is often made only of allowed characters, so check 2 cannot see it; the length can.
  *
- * Kept in its own file so a test can prove the stop without ever running the seed (which writes to
- * the live sign-in project and database). Run that test with:  npm run test:seed
+ * Kept in its own file so a test can prove the stops without ever running the seed (which writes
+ * to the live sign-in project and database). Run that test with:  npm run test:seed
  */
 
 /** Besides the letters A-Z, a-z and the digits: the marks that were proved to survive node's env-file reader unquoted, first, in the middle and last. */
 export const ALLOWED_MARKS = ['!', '@', '%', '^', '*', '-', '_', '+', '=', '.', ',', ':', '?']
 
-const ALLOWED = /^[A-Za-z0-9!@%^*\-_+=.,:?]+$/
+// One list: the pattern is built from ALLOWED_MARKS, so a mark cannot be in one and not the other.
+const ALLOWED = new RegExp(
+  '^[A-Za-z0-9' + ALLOWED_MARKS.map((mark) => mark.replace(/[\\\]^-]/g, '\\$&')).join('') + ']+$',
+)
 
 export function seedPassword(env: Record<string, string | undefined>): string {
   const value = env.SEED_PASSWORD
@@ -29,9 +37,29 @@ export function seedPassword(env: Record<string, string | undefined>): string {
       'SEED_PASSWORD holds a character the seed does not accept. A password for the seed may hold ' +
         'only the letters A to Z and a to z, the digits 0 to 9, and these marks: ' +
         ALLOWED_MARKS.join(' ') +
-        '. Write it in the env file with no quotes and no spaces around it. A value with a #, a ' +
-        'quote, a backslash or a space is refused because an env file does not read those the ' +
-        'same way everyone expects. The value is not shown here. The owner gives out the value.',
+        '. Write it in the env file with no quotes and no spaces around it, and do not use a #, a ' +
+        'quote, a backslash or a space: an env file does not read those the same way everyone ' +
+        'expects. The value is not shown here. The owner gives out the value.',
+    )
+  }
+  const asked = env.SEED_PASSWORD_LENGTH
+  if (asked === undefined || !/^[0-9]+$/.test(asked)) {
+    throw new Error(
+      'SEED_PASSWORD_LENGTH is not set, or is not a whole number written in plain digits. Put it ' +
+        'in the same env file, under SEED_PASSWORD: the number of characters of the password you ' +
+        'meant. It is there so that a value the env file read differently from what you wrote is ' +
+        'caught before any account is changed. The owner gives out the value.',
+    )
+  }
+  const meant = Number(asked)
+  const arrived = Array.from(value).length
+  if (arrived !== meant) {
+    throw new Error(
+      `The password that arrived is ${arrived} characters long, but SEED_PASSWORD_LENGTH says ` +
+        `${meant}. SEED_PASSWORD_LENGTH is the number of characters of the password you meant, so ` +
+        'that a value the env file read differently from what you wrote is caught before any ' +
+        'account is changed. A #, a quote, a backslash or a space in the value usually causes ' +
+        'this: the env file cuts or changes the value. Nothing was changed.',
     )
   }
   return value
@@ -39,8 +67,7 @@ export function seedPassword(env: Record<string, string | undefined>): string {
 
 /**
  * The seed's closing line. It gives the password's length in characters and never the value or any
- * part of it, so a value that reached the seed shorter than the person meant is noticed. For a
- * value seedPassword accepts, one character is one unit, so the count is exact.
+ * part of it. For a value seedPassword accepts, one character is one unit, so the count is exact.
  */
 export function seedDoneLine(password: string): string {
   const length = Array.from(password).length

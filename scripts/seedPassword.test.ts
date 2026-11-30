@@ -6,6 +6,11 @@ import { seedPassword, seedDoneLine, ALLOWED_MARKS } from './seedPassword'
 
 const LETTERS_AND_DIGITS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
 
+/** The two settings as a person writes them: the value and its true length. */
+function both(value: string): Record<string, string> {
+  return { SEED_PASSWORD: value, SEED_PASSWORD_LENGTH: String(Array.from(value).length) }
+}
+
 function messageFor(env: Record<string, string | undefined>): string {
   try {
     seedPassword(env)
@@ -15,25 +20,40 @@ function messageFor(env: Record<string, string | undefined>): string {
   assert.fail('expected seedPassword to throw')
 }
 
-test('a set value comes back unchanged', () => {
-  assert.equal(seedPassword({ SEED_PASSWORD: 'purple-giraffe-lamp' }), 'purple-giraffe-lamp')
+test('a set value with its true length comes back unchanged', () => {
+  assert.equal(seedPassword(both('purple-giraffe-lamp')), 'purple-giraffe-lamp')
 })
 
 test('every allowed character comes back whole, first, in the middle and last', () => {
   for (const c of [...LETTERS_AND_DIGITS, ...ALLOWED_MARKS]) {
     for (const v of [c + 'abcd12', 'ab' + c + 'cd12', 'abcd12' + c]) {
-      assert.equal(seedPassword({ SEED_PASSWORD: v }), v)
+      assert.equal(seedPassword(both(v)), v)
     }
   }
   const all = LETTERS_AND_DIGITS + ALLOWED_MARKS.join('')
-  assert.equal(seedPassword({ SEED_PASSWORD: all }), all)
+  assert.equal(seedPassword(both(all)), all)
 })
 
 test('the allowed marks are exactly the thirteen the env file was proved to keep whole', () => {
   assert.deepEqual([...ALLOWED_MARKS].sort(), [...'!@%^*-_+=.,:?'].sort())
 })
 
-test('a value holding a #, a quote, a backslash, a space, a tab or another character is refused', () => {
+test('the pattern and the exported list agree: of every printable ASCII character, exactly the letters, digits and listed marks are accepted', () => {
+  const expected = new Set([...LETTERS_AND_DIGITS, ...ALLOWED_MARKS])
+  const accepted = new Set<string>()
+  for (let code = 32; code <= 126; code++) {
+    const c = String.fromCharCode(code)
+    try {
+      seedPassword(both('ab' + c + 'cd'))
+      accepted.add(c)
+    } catch {
+      // refused
+    }
+  }
+  assert.deepEqual([...accepted].sort(), [...expected].sort())
+})
+
+test('a value holding a #, a quote, a backslash, a space, a tab or another character is refused, whatever its length setting', () => {
   const refused = [
     'blue#lantern',
     "blue'lantern",
@@ -48,7 +68,7 @@ test('a value holding a #, a quote, a backslash, a space, a tab or another chara
     'bluelantern ',
     'blue\tlantern',
     'bluelantern\n',
-    'blue\u00e9lantern',
+    'blueélantern',
     'blue$lantern',
     'blue/lantern',
     'blue~lantern',
@@ -61,38 +81,47 @@ test('a value holding a #, a quote, a backslash, a space, a tab or another chara
     'blue\u{1F600}lantern',
   ]
   for (const v of refused) {
-    assert.throws(() => seedPassword({ SEED_PASSWORD: v }), /SEED_PASSWORD/, `refused value of ${v.length} units`)
+    assert.throws(() => seedPassword(both(v)), /SEED_PASSWORD/, `refused value of ${v.length} units`)
   }
 })
 
-test('a refusal says what may be used and carries no character of the value', () => {
+test('a forbidden character in a long value is refused too (thirty or more characters)', () => {
+  const long = 'abcdefghijklmnopqrstuvwxyz0123456789'
+  for (const bad of ['#', ' ', '"', "'", '\\', '$']) {
+    const v = long.slice(0, 20) + bad + long.slice(20)
+    assert.ok(v.length >= 30)
+    assert.throws(() => seedPassword(both(v)), /does not accept/, `bad character at position 20 of ${v.length}`)
+  }
+})
+
+test('a refusal for a character says what may be used and carries no character of the value', () => {
   // These characters appear nowhere in the message, so any echo of the value would show.
-  const value = '\u20ac\u00ff\u00a7\u2603'
-  const message = messageFor({ SEED_PASSWORD: value })
+  const value = '€ÿ§☃'
+  const message = messageFor(both(value))
   for (const ch of value) assert.ok(!message.includes(ch))
   assert.match(message, /SEED_PASSWORD/)
   assert.match(message, /A to Z/)
   assert.match(message, /quotes/)
   assert.match(message, /spaces/)
   for (const mark of ALLOWED_MARKS) assert.ok(message.includes(mark), mark)
-  // not the message for a missing value, and the same text whichever character was wrong
   assert.notEqual(message, messageFor({}))
-  assert.equal(message, messageFor({ SEED_PASSWORD: 'x#y' }))
-  assert.equal(message, messageFor({ SEED_PASSWORD: 'a b' }))
+  assert.equal(message, messageFor(both('x#y')))
+  assert.equal(message, messageFor(both('a b')))
 })
 
 test('a missing setting throws', () => {
-  assert.throws(() => seedPassword({}), /SEED_PASSWORD/)
+  assert.throws(() => seedPassword({}), /SEED_PASSWORD is not set/)
+  assert.throws(() => seedPassword({ SEED_PASSWORD_LENGTH: '5' }), /SEED_PASSWORD is not set/)
 })
 
 test('an empty setting throws', () => {
-  assert.throws(() => seedPassword({ SEED_PASSWORD: '' }), /SEED_PASSWORD/)
+  assert.throws(() => seedPassword({ SEED_PASSWORD: '', SEED_PASSWORD_LENGTH: '0' }), /SEED_PASSWORD is not set/)
 })
 
 test('a blank setting throws as not set, spaces or tabs', () => {
-  assert.throws(() => seedPassword({ SEED_PASSWORD: '   ' }), /not set/)
-  assert.throws(() => seedPassword({ SEED_PASSWORD: '\t\t' }), /not set/)
-  assert.throws(() => seedPassword({ SEED_PASSWORD: ' \t ' }), /not set/)
+  assert.throws(() => seedPassword({ SEED_PASSWORD: '   ', SEED_PASSWORD_LENGTH: '3' }), /not set/)
+  assert.throws(() => seedPassword({ SEED_PASSWORD: '\t\t', SEED_PASSWORD_LENGTH: '2' }), /not set/)
+  assert.throws(() => seedPassword({ SEED_PASSWORD: ' \t ', SEED_PASSWORD_LENGTH: '3' }), /not set/)
 })
 
 test('only SEED_PASSWORD is read: other names are not a fallback', () => {
@@ -101,9 +130,56 @@ test('only SEED_PASSWORD is read: other names are not a fallback', () => {
     DEMO_PASSWORD: 'other-word-two',
     SEED_PASS: 'other-word-three',
     SEED_PASSWORD_FALLBACK: 'other-word-four',
+    SEED_PASSWORD_LENGTH: '14',
   }
-  assert.throws(() => seedPassword(others), /SEED_PASSWORD/)
-  assert.throws(() => seedPassword({ ...others, SEED_PASSWORD: '' }), /SEED_PASSWORD/)
+  assert.throws(() => seedPassword(others), /SEED_PASSWORD is not set/)
+  assert.throws(() => seedPassword({ ...others, SEED_PASSWORD: '' }), /SEED_PASSWORD is not set/)
+})
+
+test('the length setting is required: missing, empty, not a number, a decimal, negative, spaced, or a sign', () => {
+  const value = 'purple-giraffe'
+  for (const length of [undefined, '', 'abc', '12.5', '-14', ' 14', '14 ', '1 4', '+14', '1e1', '0x0e', '14\n']) {
+    const env: Record<string, string | undefined> = { SEED_PASSWORD: value }
+    if (length !== undefined) env.SEED_PASSWORD_LENGTH = length
+    assert.throws(() => seedPassword(env), /SEED_PASSWORD_LENGTH is not set, or is not a whole number/, JSON.stringify(length))
+  }
+})
+
+test('a length that is too small or too large is refused, a right one passes', () => {
+  const value = 'purple-giraffe' // 14 characters
+  assert.equal(seedPassword({ SEED_PASSWORD: value, SEED_PASSWORD_LENGTH: '14' }), value)
+  assert.equal(seedPassword({ SEED_PASSWORD: value, SEED_PASSWORD_LENGTH: '014' }), value)
+  for (const length of ['0', '1', '13', '15', '140', '99999999999999999999']) {
+    assert.throws(() => seedPassword({ SEED_PASSWORD: value, SEED_PASSWORD_LENGTH: length }), /characters long, but SEED_PASSWORD_LENGTH says/, length)
+  }
+})
+
+test('a value cut short by the env file, with the meant length, is refused with both numbers and no character of the value', () => {
+  // What node's reader hands over for an unquoted  SEED_PASSWORD=%^*+=#lantern  is the part before the #.
+  // Characters chosen so none appears in the message.
+  const cut = '%^*+='
+  const message = messageFor({ SEED_PASSWORD: cut, SEED_PASSWORD_LENGTH: '12' })
+  assert.match(message, /\b5 characters long\b/)
+  assert.match(message, /\bsays 12\b/)
+  for (const ch of cut) assert.ok(!message.includes(ch))
+  assert.match(message, /SEED_PASSWORD_LENGTH/)
+  assert.match(message, /number of characters of the password you meant/)
+  assert.match(message, /before any account is changed/)
+  assert.match(message, /#/)
+  assert.match(message, /backslash/)
+})
+
+test('the length message gives the two numbers whatever the value, and nothing of it', () => {
+  const a = messageFor({ SEED_PASSWORD: 'abcde', SEED_PASSWORD_LENGTH: '9' })
+  const b = messageFor({ SEED_PASSWORD: 'vwxyz', SEED_PASSWORD_LENGTH: '9' })
+  assert.equal(a, b)
+})
+
+test('the order of the checks: presence, then characters, then length', () => {
+  assert.match(messageFor({ SEED_PASSWORD_LENGTH: 'x' }), /SEED_PASSWORD is not set/)
+  assert.match(messageFor({ SEED_PASSWORD: 'a#b' }), /does not accept/) // no length setting at all
+  assert.match(messageFor({ SEED_PASSWORD: 'abc' }), /SEED_PASSWORD_LENGTH is not set/)
+  assert.match(messageFor({ SEED_PASSWORD: 'abc', SEED_PASSWORD_LENGTH: '4' }), /characters long, but/)
 })
 
 test('the stop message for a missing value names the setting, the files, the owner and the shell rule', () => {
@@ -122,6 +198,16 @@ test('the stop message is the same text for every missing input and carries noth
   assert.equal(message, messageFor({}))
   assert.equal(message, messageFor({ SEED_PASSWORD: '' }))
   assert.ok(!message.includes('\t'))
+})
+
+test('no stop message says a # or a backslash "is refused" (an unquoted one is cut before the check sees it)', () => {
+  const all = [
+    messageFor({}),
+    messageFor(both('x#y')),
+    messageFor({ SEED_PASSWORD: 'abc' }),
+    messageFor({ SEED_PASSWORD: 'abc', SEED_PASSWORD_LENGTH: '4' }),
+  ]
+  for (const m of all) assert.ok(!/is refused|are refused|will be refused/.test(m))
 })
 
 test('the closing line gives the length in characters, never the value', () => {
@@ -146,7 +232,7 @@ test('the length is exact for every allowed value: one allowed character is one 
 })
 
 test('the length counts characters, not bytes or UTF-16 units', () => {
-  assert.match(seedDoneLine('caf\u00e9'), /\b4 characters\b/)
+  assert.match(seedDoneLine('café'), /\b4 characters\b/)
   assert.match(seedDoneLine('a\u{1F600}'), /\b2 characters\b/)
 })
 
