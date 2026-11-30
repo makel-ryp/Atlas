@@ -2,7 +2,7 @@
  * The one place the seed script gets its password from: the SEED_PASSWORD setting, and nowhere
  * else. There is no built-in default, so a value never has to be written into the repo.
  *
- * Three checks, in this order, before the seed opens any connection or changes any account:
+ * Four checks, in this order, before the seed opens any connection or changes any account:
  *   1. SEED_PASSWORD is present (not missing, empty or blank).
  *   2. It holds only the letters A-Z and a-z, the digits and the marks in ALLOWED_MARKS. Each of
  *      these was tried through node's env-file reader and arrives whole.
@@ -16,6 +16,9 @@
  *      lower in the file, or both settings in the shell, is not caught at any length. So the docs
  *      say: write each name once, set neither in the shell, and check that the length on the
  *      seed's last line is the one you wrote.
+ *   4. It is at least MIN_LENGTH (6) characters long: the sign-in library refuses a shorter
+ *      password (firebase-admin's isPassword), and it would do so only after the seed had read
+ *      the first account. This is the last check, so a value of the wrong length is told so first.
  *
  * Kept in its own file so a test can prove the stops without ever running the seed (which writes
  * to the live sign-in project and database). Run that test with:  npm run test:seed
@@ -23,6 +26,9 @@
 
 /** Besides the letters A-Z, a-z and the digits: the marks that were proved to survive node's env-file reader unquoted, first, in the middle and last. */
 export const ALLOWED_MARKS = ['!', '@', '%', '^', '*', '-', '_', '+', '=', '.', ',', ':', '?']
+
+/** The shortest password the sign-in library accepts (firebase-admin: "at least 6 characters"). */
+export const MIN_LENGTH = 6
 
 // One list: the pattern is built from ALLOWED_MARKS, so a mark cannot be in one and not the other.
 const ALLOWED = new RegExp(
@@ -45,7 +51,8 @@ export function seedPassword(env: Record<string, string | undefined>): string {
       'SEED_PASSWORD is not set. Put it in .env.local (or in .env when there is no .env.local), ' +
         'the file the seed command loads. A SEED_PASSWORD or SEED_PASSWORD_LENGTH already set in ' +
         'the shell, even an empty one, wins over that file, so unset it there. So does a second, ' +
-        'empty line of the same name lower in the file: the lower line counts, so delete it. The ' +
+        'empty line of the same name lower in the file: the lower line counts, so delete it. So does ' +
+        'a value that begins with a #: an unquoted # ends the value, so nothing is left of it. The ' +
         'owner gives out the value.',
     )
   }
@@ -80,6 +87,14 @@ export function seedPassword(env: Record<string, string | undefined>): string {
         'account is changed. ' +
         USUAL_CAUSES +
         ' Nothing was changed.',
+    )
+  }
+  if (arrived < MIN_LENGTH) {
+    throw new Error(
+      `SEED_PASSWORD must be at least ${MIN_LENGTH} characters long: the sign-in service accepts ` +
+        'no shorter password. Choose a longer one, put its length in SEED_PASSWORD_LENGTH, and run ' +
+        'the seed again. The value is not shown here. Nothing was changed. The owner gives out ' +
+        'the value.',
     )
   }
   return value
