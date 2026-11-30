@@ -10,9 +10,12 @@
  *      password. A character outside the list is either refused by check 2 or, like a #, silently
  *      shortens the value before this code sees it: an unquoted # ends the value and drops the
  *      rest. What is left is often made only of allowed characters, so check 2 cannot see it; the
- *      length can. The length cannot tell two values of the same length apart, so a name written
- *      twice in the env file (the lower line counts) or a setting also set in the shell (it wins
- *      over the file) can still bring in a value the person did not mean: the docs say so.
+ *      length can. This code is handed one value and one length and cannot know where they came
+ *      from. A second SEED_PASSWORD line (the lower line counts) or one set in the shell (it wins
+ *      over the file) is not caught when its length matches the length line; a whole second pair
+ *      lower in the file, or both settings in the shell, is not caught at any length. So the docs
+ *      say: write each name once, set neither in the shell, and check that the length on the
+ *      seed's last line is the one you wrote.
  *
  * Kept in its own file so a test can prove the stops without ever running the seed (which writes
  * to the live sign-in project and database). Run that test with:  npm run test:seed
@@ -41,8 +44,9 @@ export function seedPassword(env: Record<string, string | undefined>): string {
     throw new Error(
       'SEED_PASSWORD is not set. Put it in .env.local (or in .env when there is no .env.local), ' +
         'the file the seed command loads. A SEED_PASSWORD or SEED_PASSWORD_LENGTH already set in ' +
-        'the shell, even an empty one, wins over that file, so unset it there. The owner gives ' +
-        'out the value.',
+        'the shell, even an empty one, wins over that file, so unset it there. So does a second, ' +
+        'empty line of the same name lower in the file: the lower line counts, so delete it. The ' +
+        'owner gives out the value.',
     )
   }
   if (!ALLOWED.test(value)) {
