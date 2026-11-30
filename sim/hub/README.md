@@ -8,7 +8,39 @@ started again without losing the round. The contract for callers is [API.md](API
 
 Two checks keep a web page open in a browser on this PC from using it: every request must carry a
 `Host` of `127.0.0.1:<port>` or `localhost:<port>`, and a post must be `application/json`. What is
-still open: any program on this PC can post. The key per bay comes with the hosted server (card 13).
+still open: any program on this PC can post. A key per bay comes with the hosted server (below).
+
+## The hosted mode
+
+The same program runs a second way. When `SIM_HUB_DATABASE_URL` is set, `npm start` (inside `sim/`) starts the
+**hosted server** instead of the hub above: the same scoring library, its posts kept in a Postgres
+database, open to the internet, with a key per bay. Without that variable nothing of it is loaded (the
+database package is not even read), and the hub above runs exactly as before. The two are separate code:
+`server.ts` and its journal and lock are not used in hosted mode.
+
+- **Keys.** Every address but `/healthz` needs `Authorization: Bearer <key>`; a key belongs to one bay and
+  reads and writes that bay only. Keys are made, withdrawn and listed by a command run where
+  `SIM_HUB_DATABASE_URL` is set: `npm run keys -- make <bay>` (the key is printed once and cannot be
+  shown again), `npm run keys -- withdraw <bay> [<number>]` (a bay may hold several live keys, so a key can
+  be replaced before the old one is withdrawn; with one live key the number can be left out), and
+  `npm run keys -- list` (bay names, numbers and dates; never a key). The server stores only each key's
+  SHA-256 fingerprint. A withdrawn key is refused from the next request on, without a restart.
+- **Numbered posts.** Each post carries `Sim-Stream` and `Sim-Post`; the server takes the next number of a
+  bay's current stream, answers the same number with the same records again, or takes post 1 of a new stream,
+  and refuses everything else with a `409`. See [API.md](API.md), version 1.
+- **One writer.** The server holds a database lock for as long as it runs. A second copy (a redeploy) waits,
+  answering `/healthz` with `200` and everything else with `503 busy`, and takes over when the first ends.
+  A `200` to a post is sent only after its transaction is committed; if a commit fails, or its outcome is
+  not known, or the connection that writes is lost, the server answers `503` and ends, and the platform
+  starts it again and it reads the truth back.
+- **Port.** It listens on `PORT` (default 8080) on all IPv4 interfaces (`0.0.0.0`). It does not listen on
+  IPv6. If a platform's private network reaches services over IPv6 only, that needs a change here.
+- **Console.** Methods, fixed address words, status codes, bay names and counts. Never a key, a
+  fingerprint, the database address, a name or an id.
+- **Setting it up on Railway:** [RAILWAY.md](RAILWAY.md), one page.
+- **Tests.** The hosted server's tests run against a Postgres that the test starts on this PC (loopback,
+  a temporary folder, stopped again) from `sim/db-test`, which has its own `npm ci`. They never touch a
+  real database. They run one file at a time: see "Tests" below.
 
 ## The two commands
 
@@ -63,4 +95,4 @@ inside those gaps. The hub notices at the next post.
 
 ## Tests
 
-`npm run test:sim` runs the library's tests and the hub's (`sim/hub/test`).
+`npm run test:sim` runs the library's tests, the hub's (`sim/hub/test`), the bay program's, and the database tests of the hosted server (`sim/db-test`, one file at a time). It needs `npm ci` in `sim/` and in `sim/db-test`; it fails with a plain message, not a skip, when one is missing.

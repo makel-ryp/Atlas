@@ -1,7 +1,16 @@
-# sim hub API, version 0
+# sim hub API, versions 0 and 1
 
-This file is the contract. The bay program is built against it. The hub is a small server that
-takes GSPro shot records and answers with each player's scores, using the library in `sim/core`.
+This file is the contract. The bay program is built against it. There are two servers that take GSPro
+shot records and answer with each player's scores, using the library in `sim/core`:
+
+- **Version 0, the hub on this PC** (`/v0/...`, below): this PC only, no sign-in, its data in a file.
+- **Version 1, the hosted server** (`/v1/...`, [further down](#version-1-the-hosted-server)): open to the
+  internet, a key per bay, its data in a database, every post numbered. It is what `npm start` runs when
+  `SIM_HUB_DATABASE_URL` is set (see [RAILWAY.md](RAILWAY.md)).
+
+The two are separate: nothing in version 1 changes a line of version 0.
+
+# Version 0: the hub on this PC
 
 **Where it listens:** `http://127.0.0.1:5077` by default (`SIM_HUB_PORT` changes the port). The
 address is always `127.0.0.1`: this PC only. There is no sign-in, no key and no cross-origin
@@ -19,7 +28,7 @@ support (no `Access-Control-*` header is ever sent).
 Why: a web page open in a browser on this PC can reach `127.0.0.1` too. It can send a `text/plain`
 post without asking first, and a page that tricks the browser's name lookup can read answers under
 another `Host`. These two checks shut both. What is still open: **any program on this PC can post.**
-The key per bay comes with the hosted server (card 13).
+A key per bay comes with the hosted server (version 1, below).
 
 **Every answer the hub writes** is JSON with `Content-Type: application/json`. An error answer is
 `{ "error": "<word>" }` with a fixed word; it never carries anything from the request. A request
@@ -106,3 +115,91 @@ Example: `GET /v0/rounds` gives `200 { "rounds": [ { "roundId": 19, "courseKey":
 - One hub per data folder: the hub takes a lock in the data folder before it does anything else: a numbered file `hub.lock.<n>` (the highest number is the current lock) holding its process id and a token only it knows, made whole with a hard link so it is never seen half-written. It removes its own file when it stops, but only if it still holds its own id and token. A second hub on the same folder refuses to start and touches nothing; the refusal names the lock file and the process id in it and says that the process may be another program (a lock holds only an id), so nothing should be stopped on that account: delete the named file if no hub is running. A lock number above a billion is refused too. Before every post is written, and again once it is on the disk, the hub checks that its journal file is still the file at the journal's path (same device and file number) and that its own lock file still holds its id and token; if not, the post is answered 503 `journal_unavailable` (or 500 if it was already written), one plain line is printed once, and every later post is 503 until the hub is restarted. A look that cannot tell (the lock file or the journal cannot be read or looked at for a reason other than "not there", for example because another program holds it for a moment) is not a lost lock: that post is answered 503 busy (or 500 if its line was already written), one plain line is printed at the first such look of a stretch, and again at a later look that cannot tell once a minute has passed since it was last printed (it then says about how many minutes the stretch has lasted, that nothing is lost, that the hub takes posts again by itself once it can read the file, and what to check), and the hub looks again at the next post. A starter that finds the current lock unreadable is refused with "cannot be read" and the words that a hub may be running under that lock, that another program may be holding the file, to try again in a moment, and to delete the file only when no hub is running. When the last lock's process is gone, the next starter takes the next number; of two starters at once only one can create a given number. The winner removes locks older than the one before its own and the temporary files of starters that are gone. The data folder's file system must support hard links, or the hub refuses to start. Start order: the lock, then the port, then the journal is read (503 busy meanwhile). A start that fails on the lock or the port leaves the folder as it was, except that the folder itself may have been made for the lock.
 - The hub's console shows only methods, fixed address words, status codes and counts (a post the client dropped before its body ended is logged as `aborted`). It never
   prints a name, an id or anything else from a request.
+
+
+# Version 1: the hosted server
+
+Selected when `SIM_HUB_DATABASE_URL` is set; otherwise `npm start` runs the hub of version 0. It
+listens on all IPv4 interfaces on `PORT` (default 8080; `SIM_HUB_PORT` if `PORT` is not set). There is
+no `Host` check and no cross-origin support (no `Access-Control-*` header is sent): the key is the check.
+
+**Every answer** is JSON with `Content-Type: application/json`, and an error is `{ "error": "<word>" }`
+with a fixed word that never carries anything from the request.
+
+**The key.** Every address except `/healthz` needs `Authorization: Bearer <key>`. A key belongs to one
+bay and is made by the key command (`npm run keys -- make <bay>`, shown once). The server keeps only the
+key's SHA-256 fingerprint. The check is made on every request, before the body is read, so a key that has
+been withdrawn is refused from the next request on, with no restart. A fingerprint sent as a key is a
+wrong key. A bay's name is 1 to 32 lower-case letters, digits and hyphens; the bay is in the address.
+
+## The table
+
+| Request | Answer |
+|---|---|
+| `GET /healthz` (no key) | `200 { "ok": true }` as soon as the database can be reached, even while this server waits for the writer lock. `503 { "error": "database_unreachable" }` when it cannot. Any method but `GET`: `405` |
+| Any other address with no key, a wrong key, a withdrawn key, or a stored fingerprint sent as a key | `401 { "error": "unauthorized" }` with `WWW-Authenticate: Bearer`, decided before the body is read; nothing is written and nothing about the key is printed. This includes addresses that do not exist |
+| A good key, an address that is not one of the two below | `404 { "error": "not_found" }` |
+| A good key on another bay's address | `403 { "error": "wrong_bay" }`; nothing is written |
+| A good key, the right bay, the wrong method | `405 { "error": "method_not_allowed" }` with `Allow` |
+| `POST /v1/bays/<bay>/shots` with a good key, `Content-Type: application/json`, a body `{ "records": [ ... ] }`, and the headers `Sim-Stream` and `Sim-Post` | `200 { "added", "revised", "unchanged", "conflicts" }`, the same four counts the hub of version 0 answers, sent only after the post's transaction is committed |
+| The same number of the current stream again, with the same records | `200` with the same counts as the first time; nothing is written |
+| Any other number or stream that the rules below do not allow | `409 { "error": "<word>" }`; nothing is written |
+| A record the library refuses | `400 { "error": "unknown_layout" }`; the whole batch is refused and nothing is written. Also `400 bad_json` (the body is not JSON), `400 bad_shape` (not an object with a `records` array) and `400 bad_post_headers` (see below) |
+| A body over 32 MB | `413 { "error": "too_large" }`; nothing is written. A body not complete 30 seconds after the headers: `408 { "error": "body_timeout" }` |
+| A post that is not `application/json` | `415 { "error": "unsupported_media_type" }` |
+| `GET /v1/bays/<bay>/rounds` with that bay's key | `200` with that bay's rounds, in the shape `GET /v0/rounds` has: `{ "rounds": [...], "rangeShots": n, "issues": [...] }` (empty lists for a bay with no posts) |
+| A post or a read while the server waits for the writer lock or is reading its posts back; a key check the server could not make; four posts already being read | `503 { "error": "busy" }` with `Retry-After: 1`; nothing is written. Send it again after a second |
+| The server cannot stand behind its answers (a commit failed or its outcome is not known, or the writer connection was lost) | `503 { "error": "unavailable" }` to everything but `/healthz`, and the process ends about 100 ms later; the platform starts it again and it reads the truth back from the database. No read ever shows a post that is not committed |
+| Anything unexpected | `500 { "error": "internal" }`; the cause is not given |
+
+## `POST /v1/bays/<bay>/shots`
+
+Request: `Content-Type: application/json`, body `{ "records": [ ... ] }` (records exactly as GSPro writes them),
+at most 32 MB, and two headers:
+
+- `Sim-Stream`: 8 to 64 characters of letters, digits, `-` and `_`. A bay program makes one for its data
+  folder, once, for life.
+- `Sim-Post`: the post's number in that stream, a whole number from 1 to 999999999 without leading zeros.
+
+Anything else in either header is `400 bad_post_headers`, answered before the body is read.
+
+**Which posts the server takes** (per bay). Its "current stream" is the stream of the last post it took.
+
+1. The next number (the last taken plus one) of the current stream: taken.
+2. The last number taken again, of the current stream, with the same records (the same after parsing:
+   white space in the body does not matter): answered again with the counts it gave the first time, and
+   nothing is written. This is what makes a post whose answer was lost safe to send again.
+3. Post 1 of a stream the bay has never had: taken, and that stream becomes the current one. (A bay's first
+   post must be post 1 of some stream.)
+4. Everything else is `409`, and nothing is written, with one of these words:
+   - `different_body`: the last number again, with other records.
+   - `old_post`: a lower number than the last, of the current stream.
+   - `gap`: a number above the next one.
+   - `old_stream`: a stream the bay has had before and that is not the current one.
+   - `bad_start`: a bay's first post, or a new stream's first post, that is not number 1.
+
+What that is for: a data folder put back from a copy, a `sent.json` put back alone, an out-of-order post and
+a second copy of the bay program with its own data folder each end in a plain refusal instead of an older
+score. The sender's side of this is in the [collector README](../collector/README.md).
+
+A `400` or `413` does not use up a number. A `200` is sent only after the post and the bay's state are
+committed in one transaction. Records are stored as text, so a restart reads back exactly what was
+ingested: the scores after a restart are the scores before it, byte for byte.
+
+## `GET /v1/bays/<bay>/rounds`
+
+That bay's rounds: `200 { "rounds": [...], "rangeShots": n, "issues": [...] }`, as described for `GET /v0/rounds`.
+A key reads its own bay's scores and nothing else; two bays that both have a round 19 have two different
+rounds 19. There is no way yet to read all bays at once.
+
+## One writer, and what the status codes mean for a sender
+
+- One server at a time holds the database's writer lock, on the one connection all writes go through, for as
+  long as it runs. A second copy (a redeploy, for a moment) answers `/healthz` with `200` and everything else
+  with `503 busy`, and takes over when the first ends. If the writer connection is lost, the server ends.
+- A sender keeps one post in flight per bay, as for version 0.
+- `401` and `403` mean the key or the bay is wrong: sending the same post again does not help. `409` means the
+  server does not expect this stream and number: nothing sent again will help until the sender starts a new
+  stream. `503` means try again.
+- The console shows only methods, fixed address words, status codes, bay names and counts. It never prints a
+  key, a fingerprint, the database address, or anything from a record.

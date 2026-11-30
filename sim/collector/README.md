@@ -1,25 +1,25 @@
 # sim collector
 
 A small program that runs beside GSPro on the bay PC. It watches GSPro's round file
-(`currentRound.dat`), finds shot records it has not sent yet and posts them, in order, to the
-[sim hub](../hub/README.md). The hub answers with each player's scores.
+(`currentRound.dat`), finds shot records it has not sent yet and posts them, in order, to a server:
+either the [sim hub](../hub/README.md) on the same PC, or the hosted server with a key for this bay
+(see [RAILWAY.md](../hub/RAILWAY.md)). The server answers with each player's scores.
 
 ```bash
-npm run sim:hub         # in one window: the server
+npm run sim:hub         # in one window: the hub on this PC
 npm run sim:collector   # in another: this program
 ```
 
-Run one copy of this program for a GSPro file. If a second one was started by mistake, close it and
-then do the step in the section below, at once: two copies each post every shot, and the program's own
-checks do not cover them. See
-[One post at a time, and one copy of the program](#one-post-at-a-time-and-one-copy-of-the-program).
+Run one copy of this program for a GSPro file. A second copy on the same data folder is refused
+(see [One post at a time, and one copy of the program](#one-post-at-a-time-and-one-copy-of-the-program)).
+If something goes wrong and a step is needed, there is one: [If something went wrong](#if-something-went-wrong).
 
 At start it prints one line naming the round file it watches. Then it prints one line of counts and
 states whenever one changes, for example
 `copies=12 queued=9 sent=9 refused=0 pending=0 server=up file=ok`. It never prints a player name,
-an id or anything else from the file.
+an id, a key or anything else from the file.
 
-## The three settings
+## The settings
 
 Read from the environment:
 
@@ -27,24 +27,27 @@ Read from the environment:
   folder `GSPro` under the signed-in Windows user's `AppData\LocalLow` (two `GSPro` folders, one in
   the other; built from the environment at run time). If the file has not been seen for 30 seconds
   the status says `file=not-found` and the line naming the file is printed again: check the path.
-- `SIM_HUB_URL`: where the hub listens. Default `http://127.0.0.1:5077`.
-- `SIM_COLLECTOR_DATA`: its own folder for the copy, the outbox, the record of what was sent and
-  the refused file. Default `sim/collector/.data`, which git ignores.
+- `SIM_HUB_URL`: where the server is. Default `http://127.0.0.1:5077`, the hub on this PC. For the
+  hosted server it is `https://<its address>` (no path, no user name). See "Where it sends" below.
+- `SIM_BAY`: this bay's name, 1 to 32 lower-case letters, digits and hyphens. Needed with a key.
+  **Setting it without `SIM_BAY_KEY` is refused at start**, so a bay name is never silently ignored
+  and the shots sent to a hub on this PC by mistake.
+- `SIM_BAY_KEY`: this bay's key, made once by the key command on the server (shown once). Letters,
+  digits, `-` and `_`, 16 to 128 of them. With a key the program posts to `/v1/bays/<bay>/shots` and
+  sends the key as `Authorization: Bearer`; without one it posts to `/v0/shots` as it always did.
+  The key is never printed, never written to the data folder and never part of an error. Put it in
+  the environment of this program only.
+- `SIM_COLLECTOR_DATA`: its own folder for the copy, the outbox, the record of what was sent, the
+  refused file and the lock. Default `sim/collector/.data`, which git ignores.
 
   **Keep or move the data folder only as a whole.** Never put back `sent.json` or `outbox.jsonl` on
-  its own from a copy or a backup. The program cannot tell an older `sent.json` from an honest earlier
-  state: it takes the shots after the position in that file as not yet sent and sends them again, the
-  older versions of a shot first, and the hub then shows an older score for that shot until the newer
-  version arrives in a later post. A whole folder put back from a copy is itself an old folder: if a
-  shot was waiting in it when the copy was taken, the start sends that older version over the newer
-  one the hub holds. So a data folder put back from a copy or a backup, whole or in part, must not be
-  started. When a file of the data folder was lost, was put back from a copy, or is in doubt, there is
-  one thing to do: stop the program, move the whole data folder aside, and start the program with an
-  empty data folder. That sends the shots still in GSPro's file, read from that file and sent again at
-  their latest versions (the hub answers `unchanged` for a shot it already holds in the same version
-  and `revised` for one it holds in an older version); waiting shots that GSPro's file no longer holds
-  are not sent. A later card (the server with a key per bay) numbers the posts so that the hub can
-  refuse an older one; until then this is a rule for the person.
+  its own from a copy or a backup, and never put back a whole folder from a copy. The program cannot
+  tell an older `sent.json` from an honest earlier state: it takes the shots after the position in
+  that file as not yet sent and sends them again, the older versions of a shot first. Against the
+  hosted server the post numbers (below) turn that into a plain refusal; against a hub on this PC
+  nothing refuses it, and the hub shows an older score for that shot until the newer version arrives
+  in a later post. When a file of the data folder was lost, was put back from a copy, or is in
+  doubt, there is one thing to do: [If something went wrong](#if-something-went-wrong).
 
 ## What it never does to GSPro's file
 
@@ -58,20 +61,65 @@ test. A program that saves by replacing the file, or that allows no sharing at a
 against any reader on Windows. The recorder used on 2026-11-23 read the file the same way through a
 full round without trouble. A live check beside GSPro is the owner's, after the merge.
 
-## Sends only to this PC, for now
+## Where it sends
 
-`SIM_HUB_URL` must be `http://127.0.0.1:<port>` or `http://localhost:<port>`. Any other address, and
-`https`, is refused at start with a plain message. A redirect from the server is never followed.
-Only the hub's own answer counts as sent: a `200` whose body carries the four counts adding up to
-the batch. The hub has no sign-in yet.
+Without a key: `SIM_HUB_URL` must be `http://127.0.0.1:<port>` or `http://localhost:<port>`. Any other
+address, and `https`, is refused at start with a plain message.
+
+With a key (`SIM_BAY` and `SIM_BAY_KEY` both set): `SIM_HUB_URL` is `https://<address>`, or, for a test
+on this PC, `http://127.0.0.1:<port>` or `http://localhost:<port>`. Plain `http` to any other address
+is refused at start, key or no key: a key is never sent in the clear beyond this PC. A redirect from
+the server is never followed (nothing, and no key, goes to the address it names). Only the server's
+own answer counts as sent: a `200` whose body carries the four counts adding up to the batch, and
+no more than 64 KiB of an answer is read.
+
+### What the post number does
+
+Every post, keyed or not, carries two headers: `Sim-Stream`, a random id this data folder made once
+(it is kept in `sent.json`), and `Sim-Post`, the post's number in that stream: 1, 2, 3. The number of
+the post now being sent, and how many waiting records it covers, are written to `sent.json` **before**
+the post is sent. So a post that reached the server but whose answer was never marked (a crash, a
+power cut) is sent again as it was: the same records under the same number, and the server answers
+it again and adds nothing, even if more shots have been queued since (they follow in the next post).
+
+**Against the hosted server** the number is checked, per bay. It takes only the next number of the
+stream it knows, the same number again with the same records, or post 1 of a stream it has never
+seen (which then becomes the stream it knows). Everything else is a `409`, and nothing is written. That
+is how a data folder put back from a copy, a `sent.json` put back alone, and a second copy with its
+own data folder end in a plain refusal instead of an older score.
+
+**Against a hub on this PC the number is not checked.** The hub ignores both headers, and the rule
+for a person stays: never put back a file or a folder from a copy, and run one copy only. Numbering
+there would reopen the journal file's rules, which took thirteen rounds to get right.
 
 ## What it does when things go wrong
 
-The status word `server=` says why: `up`; `down` (no answer); `redirect` (a 3xx, never followed);
-`unexpected` (a 200 that is not the hub's answer); `busy` (a 503); `refusing-<status>` (any other
-answer). In every case except `up` the batch stays and it tries again, waiting longer each time, at
-most 30 seconds; a `Retry-After` in whole seconds is honoured up to 30 seconds. A 400 or 413 moves
-that batch to `refused.jsonl` and it is not retried.
+The status word `server=` says why:
+
+| Word | Meaning |
+|---|---|
+| `up` | answered well |
+| `down` | no answer (a refused connection, a timeout) |
+| `answer-pending` | the program's own gate refused to send, because an earlier send was still unanswered; nothing left this PC |
+| `redirect` | a 3xx; never followed |
+| `unexpected` | a `200` that is not the server's answer, or an answer longer than the program reads |
+| `busy` | a 503: the server is busy or starting; try again |
+| `hub-needs-restart` | the hub on this PC answered `503 journal_unavailable`: it takes no more shots until it is restarted (see its console) |
+| `key-refused` | `401`: the server does not accept this key (wrong, or withdrawn) |
+| `wrong-bay` | `403`: the key is for another bay than `SIM_BAY` |
+| `folder-refused` | `409`: the server does not expect this data folder; see below |
+| `refusing-<status>` | any other answer |
+
+In every case except `up` the batch stays and it tries again, the same records under the same number,
+waiting longer each time, at most 30 seconds; a `Retry-After` in whole seconds is honoured up to 30
+seconds. `key-refused` and `wrong-bay` wait the full 30 seconds each time: check `SIM_BAY_KEY` and
+`SIM_BAY`, and ask for a new key if it was withdrawn. A 400 or 413 moves that batch to `refused.jsonl`
+and it is not retried; the number is not used up. The refused file gets that batch's line once, even
+if the write that follows it had to be tried again.
+
+`folder-refused` is different: after a `409` the program sends nothing more until it is restarted,
+and prints one line that points to [If something went wrong](#if-something-went-wrong).
+(It keeps reading GSPro's file and queueing, so nothing is lost while you do the step.)
 
 - File missing (GSPro has not started a round): waits, no error.
 - A copy cut off mid-write: tried again on the next look; the status says `broken` after ten seconds.
@@ -80,62 +128,83 @@ that batch to `refused.jsonl` and it is not retried.
 - GSPro empties its file at a new round: records of the earlier round still waiting are still sent.
 - A shot is never twice in one post: if a record changes while its first version waits, the later
   version goes in the next post.
-- Stopped and started again: it carries on from its data folder. A batch can be sent twice after a
-  crash; the hub answers `unchanged` for it.
-- A start that fails says what is wrong and to stop the program and move the data folder aside
-  (it may hold shots not yet sent). It never says to delete it.
+- Stopped and started again: it carries on from its data folder. A post that reached the server
+  before a crash is sent once more as it was, and the server answers it again.
+- A start that fails says what is wrong, and to stop the program and move the data folder aside (it
+  may hold shots not yet sent). It never says to delete it.
+- A write to the program's own files that returns having written only part of its text is an error,
+  not a success.
 
 ## One post at a time, and one copy of the program
 
-The program sends one post at a time. It waits for the hub's answer, or gives up on it after 10
+The program sends one post at a time. It waits for the server's answer, or gives up on it after 10
 seconds, before it sends the next one. This is the rule the hub's [API.md](../hub/API.md) sets for
 every sender, and the reason is that the hub keeps, of two overlapping posts that hold the same shot,
 the one whose body finished last: with two posts in flight an older copy of a shot could be put over
-a newer one.
+a newer one. The program's own sender refuses a second post while one is unanswered (the refused post
+sends nothing and marks nothing, the status says `answer-pending`, and the program tries again after
+a wait).
 
-Run one copy of the program for a GSPro file. The program's own sender refuses a second post while
-one is unanswered (the refused post sends nothing and marks nothing, and the program tries again
-after a wait); that gate is inside one copy of the program and does not cover two copies. Two copies,
-each with its own data folder, post every
-shot twice, and in the ordinary case, with both copies left running to the end, the hub still ends on the right
-scores (a test of this program feeds the recorded round to two copies and the hub ends on the right
-scores); that does not show that two copies are safe in every case: if one of them is closed early,
-the hub can be left on an older version of a shot (see the step below). Two copies started without `SIM_COLLECTOR_DATA` share one data
-folder, which is the easiest way to run two by mistake. The hub still ends on the right scores, but
-both copies write every shot into the one outbox, and the record of what was sent is whichever copy wrote it last; so at the next start shots
-already sent can be sent again, up to every shot of the round, and older versions of a shot can be sent
-after newer ones: the hub can then show an older score for that shot until its newest version is sent again.
-While both run, each may show `disk=error` for a moment. While two copies run on one GSPro file,
-whether they share a data folder or not, the hub can also show an older version of a shot for a while
-(an older copy of a shot is posted after a newer one was acknowledged), and two posts can be out at
-once; the scores end right only while a copy that still has the newer version to send keeps running.
-Once a copy is closed, the hub can be left on an older version until the step below is done. So run one
-copy per bay PC. (A later card adds a lock on the data folder.)
+**Run one copy of the program for a GSPro file.** The data folder has a lock, the file
+`collector.lock` in it, holding the process id of the copy that holds it:
 
-**If two copies of the program ran at the same time for one GSPro file, do all of this at once:**
-close the second window; stop the other copy too; move its data folder aside (both data folders, if
-each copy had its own); start one copy with an empty data folder. The reason: a copy never sends again
-a version of a shot it has already had acknowledged. So if the copy that was closed posted an older
-version of a shot last, the hub keeps showing that older score, and the copy left running will not put
-it right, however long it runs. One copy started on an empty data folder reads GSPro's file again and
-sends every shot in it at its latest version (what that sends is said above, under
-`SIM_COLLECTOR_DATA`), which puts it right.
+- A second copy started on the same data folder (two windows, with the same `SIM_COLLECTOR_DATA` or
+  both with none) **refuses to start and changes nothing**; its message names the other copy's process
+  id and points here. Close the second window. The first copy is not touched.
+- The lock is let go when the copy is stopped with Ctrl+C. A copy that was killed (or whose window was
+  closed in a way that does not let it stop) leaves its lock behind; the next start sees that the
+  process is gone, replaces the lock and prints one line saying so.
+- After a restart of the PC, the process id in a leftover lock may belong to some other program. The
+  start is then refused, and the message says so: stop nothing; make sure no copy of this program is
+  running, move `collector.lock` out of the data folder and start again.
+- The lock covers a data folder, not the GSPro file. Two copies each with **its own** data folder are
+  not stopped by it, and each posts every shot. Against the hosted server the second stream's first
+  post replaces the first's as the one the server knows, and the first copy is refused with a `409` at
+  its next post (`folder-refused`). Against a hub on this PC nothing refuses either, and the hub can
+  be left on an older version of a shot. So run one copy per bay PC; if two ran, do the step in
+  [If something went wrong](#if-something-went-wrong) for both data folders.
 
-A data folder that was moved aside and still holds shots not
-yet sent must not be started again after the round it belongs to has been played on: its waiting shots
-are older copies and would be put over newer ones. Keep such a folder, and do not start the program on
-it again; the program cannot tell which round its waiting shots belong to, so there is no safe way yet
-to send them.
-If you move a data folder aside and start the program fresh, the shots of the round that is still in
-GSPro's file are read from that file and sent again (the hub answers `unchanged` for a shot it
-already holds in the same version and `revised` for one it holds in an older version); only waiting shots that GSPro's file no longer holds, from an earlier round or from before the
-file was emptied, are never sent.
+## If something went wrong
+
+There is one step. **Stop the program, move the whole data folder aside (do not delete it, and do not
+put any of it back), and start the program with an empty data folder.**
+
+What that does: the program reads GSPro's file again and sends every shot still in it, at its latest
+version (the server answers `unchanged` for a shot it already holds in the same version and `revised`
+for one it holds in an older version). With the hosted server the empty folder is a new stream, which
+the server takes at its post 1 and knows from then on; the old folder's stream is refused from then on.
+Shots that were waiting in the old folder and that GSPro's file no longer holds (an earlier round, or
+from before the file was emptied) are not sent: keep the folder you moved aside for that reason, but
+**never start the program on it again**: its waiting shots are older copies, and the program cannot tell
+which round they belong to.
+
+The cases that lead here:
+
+- **A second window.** On the same data folder the second copy refuses to start and changed nothing:
+  close it and carry on, no step. If two copies ran with a data folder each, close both, and do the
+  step for each folder.
+- **A start that is refused.** The message says what it found ("The record of what was sent is
+  damaged", "The outbox file is damaged", "do not belong together", "shorter than the record of what
+  was sent", "has no record of what was sent beside it") and to move the data folder aside. A
+  folder the earlier version left with shots queued and nothing yet sent is one of these: it is now
+  refused, because the outbox is never made before `sent.json`. The shots it held are sent again from
+  GSPro's file, if GSPro's file still has them.
+- **A folder or a file put back from a copy or a backup**, whole or in part: `sent.json` or
+  `outbox.jsonl` alone, or a whole folder from an older day. It is an old folder, whatever it looks
+  like.
+- **Going back a version.** A program from before this change refuses a data folder that a later
+  program has tidied ("The outbox file is damaged"), and it sends no post numbers. To go back to an
+  older version, move the data folder aside.
+- **The `folder-refused` state** (the server answered `409`, and the program printed one line pointing
+  here): the server does not expect this data folder. It does not say why to the program; the reasons
+  are the same number with other records, an older number, a number missing, a stream it has had
+  before, or a first post that is not number 1.
 
 ## Limits
 
 - Shots are captured only while the program runs. If it is down while GSPro starts a new round,
   shots of the earlier round it had not yet queued are gone.
-- While the hub cannot be reached, waiting shots are kept on disk and in memory (about 13 MB for an
+- While the server cannot be reached, waiting shots are kept on disk and in memory (about 13 MB for an
   eight-player round).
 - The outbox is tidied: when nothing is waiting and the file is over 1 MB it is rewritten to one
   short line per shot of the current round. Each append is forced onto the disk before it counts.
@@ -144,16 +213,22 @@ file was emptied, are never sent.
   then writes the record of what was sent with the same number. If the program is stopped or crashes
   between the two, the next start sees that the outbox is one tidy-up ahead and finishes the job: shots
   already acknowledged are not sent again, except the one batch whose acknowledgement could not be saved,
-  which is sent once more with the content the hub already holds. If the second write failed and the program went on, the
+  which is sent once more with the content the server already holds. If the second write failed and the program went on, the
   shots it queued after the tidy-up wait on the disk after the tidy-up's lines; the next start finds
   them there and sends them. Files that do not belong together (any
   other pair of numbers) stop the start with a message to move the data folder aside. An empty read of
   GSPro's file never starts a tidy-up. The header costs one short line, read once at start, in the
-  same pass over the file as every other line. A program from before this change refuses a data folder
-  that this one has tidied ("The outbox file is damaged") and changes nothing in it, and this program
-  still reads that folder afterwards; so to go back to an older version, move the data folder aside.
-  When writing a shot to the outbox fails, the outbox is cut back to what the program had counted
-  before anything else is written, so a shot is never in it twice.
+  same pass over the file as every other line.
+- `sent.json` is written before the outbox is first made, and carries the stream, the last number
+  acknowledged and how many records the post now being sent covers. A start that finds an outbox with
+  shots in it and no `sent.json` is refused.
+- When writing a shot to the outbox fails, the outbox is cut back to what the program had counted
+  before anything else is written, so a shot is never in it twice. If that cut-back fails too, nothing
+  is appended until one has worked, and it is tried again after 1 second, then 2, 4, ... at most 30
+  seconds, not on every look at GSPro's file.
+- If the program is stopped between a refusal's line in `refused.jsonl` and the write of `sent.json`
+  that follows it, the next start refuses the batch again and the file holds its line twice. Within one
+  run it holds it once.
 - `refused.jsonl` is never cleared by the program.
 
 Tests: `npm run test:sim`.
