@@ -16,7 +16,12 @@ The same program runs a second way. When `SIM_HUB_DATABASE_URL` is set, `npm sta
 **hosted server** instead of the hub above: the same scoring library, its posts kept in a Postgres
 database, open to the internet, with a key per bay. Without that variable nothing of it is loaded (the
 database package is not even read), and the hub above runs exactly as before. The two are separate code:
-`server.ts` and its journal and lock are not used in hosted mode.
+`server.ts` and its journal and lock are not used in hosted mode. A hosted start whose one variable is
+missing never falls through to the hub above: `SIM_HUB_DATABASE_URL` set but empty, or `PORT` set and
+`SIM_HUB_DATABASE_URL` not, stops the start with one line on stderr and exit code 1, and nothing listens.
+The lines are `SIM_HUB_DATABASE_URL is set but empty: set it to the database address, or remove it to start the hub of this PC` and
+`PORT is set but SIM_HUB_DATABASE_URL is not: a hosted start needs the database address (see sim/hub/RAILWAY.md); the hub of one PC does not use PORT`.
+With neither set, the hub above starts as it always did.
 
 - **Keys.** Every address but `/healthz` needs `Authorization: Bearer <key>`; a key belongs to one bay and
   reads and writes that bay only. Keys are made, withdrawn and listed by a command run where
@@ -26,8 +31,9 @@ database package is not even read), and the hub above runs exactly as before. Th
   `npm run keys -- list` (bay names, numbers and dates; never a key). The server stores only each key's
   SHA-256 fingerprint. A withdrawn key is refused from the next request on, without a restart.
 - **Numbered posts.** Each post carries `Sim-Stream` and `Sim-Post`; the server takes the next number of a
-  bay's current stream, answers the same number with the same records again, or takes post 1 of a new stream,
-  and refuses everything else with a `409`. See [API.md](API.md), version 1.
+  bay's current stream, answers the same number with the same records again (with the first answer's text,
+  byte for byte, also after a restart), or takes post 1 of a new stream, and refuses everything else with a
+  `409`. See [API.md](API.md), version 1.
 - **One writer.** The server holds a database lock for as long as it runs. A second copy (a redeploy) waits,
   answering `/healthz` with `200` and everything else with `503 busy`, and takes over when the first ends.
   A `200` to a post is sent only after its transaction is committed; if a commit fails, or its outcome is
@@ -35,9 +41,12 @@ database package is not even read), and the hub above runs exactly as before. Th
   starts it again and it reads the truth back.
 - **What grows, and what is limited.** Every post is kept for ever: the table of posts and the server's memory
   (one book per bay, read back in full at every start) grow with every post, and nothing trims them yet. A post
-  may hold at most 16 MiB (the hub of one PC keeps its 32 MB): the bay program sends at most 200 records in one
-  post and the largest record in the recording is 62,082 bytes, so its worst post is about 12.4 MB. What is stored
-  is the records of the post and nothing beside them. `/healthz` is answered from what the server last saw of its
+  may hold at most 16 MiB (the hub of one PC keeps its 32 MB): the bay program cuts a post at 200 records or 8 MiB
+  of body, whichever comes first, and always sends at least one record, so a post is at most 8 MiB unless one
+  record alone is larger (the largest record in the recording is 62,082 bytes). A single record between 8 and
+  16 MiB goes alone and is taken; one over the limit is refused with a `413` and the bay program keeps it in its
+  refused file. What is stored is the post's `records` array and nothing beside it (a field a record carries
+  beyond the ones the library names stays with that record). `/healthz` is answered from what the server last saw of its
   database (looked at every 3 seconds), never with a query per request; at most 4 key checks run at once, and
   above that the answer is `503 busy`; the server's own timeouts are 10 s for headers, 60 s for a whole request
   and 5 s for an idle connection.
@@ -55,11 +64,14 @@ database package is not even read), and the hub above runs exactly as before. Th
 ```bash
 npm run sim:hub      # starts it; prints one line saying where it listens
 npm run sim:replay   # posts the 38 recorded copies to it, then prints the scorecard
+npm run sim:scores   # reads a bay's rounds back and prints the scorecard (the hosted server, or this hub)
 ```
 
 `sim:hub` reads `SIM_HUB_PORT` (default 5077) and `SIM_HUB_DATA` (default `sim/hub/.data`, which
 git ignores). `sim:replay` takes `--url` (default `http://127.0.0.1:5077`):
-`npm run sim:replay -- --url http://127.0.0.1:5078`.
+`npm run sim:replay -- --url http://127.0.0.1:5078`. `sim:scores` takes no argument: it reads `SIM_HUB_URL`,
+`SIM_BAY` and `SIM_BAY_KEY` from the environment, with a key from the hosted server and with none from a hub
+on this PC; see "Reading the scores" in the [collector README](../collector/README.md).
 
 ## Where the data is
 

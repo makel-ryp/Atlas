@@ -136,26 +136,26 @@ wrong key. A bay's name is 1 to 32 lower-case letters, digits and hyphens; the b
 
 | Request | Answer |
 |---|---|
-| `GET /healthz` (no key) | `200 { "ok": true }` as soon as the database can be reached, even while this server waits for the writer lock. `503 { "error": "database_unreachable" }` when it cannot. Any method but `GET`: `405` |
+| `GET /healthz` (no key) | `200 { "ok": true }` when the server's last look at its database worked, even while this server waits for the writer lock; `503 { "error": "database_unreachable" }` when it did not. The server looks every 3 seconds, and once before it starts to listen; a request makes no query. Any method but `GET`: `405` |
 | Any other address with no key, a wrong key, a withdrawn key, or a stored fingerprint sent as a key | `401 { "error": "unauthorized" }` with `WWW-Authenticate: Bearer`, decided before the body is read; nothing is written and nothing about the key is printed. This includes addresses that do not exist |
 | A good key, an address that is not one of the two below | `404 { "error": "not_found" }` |
 | A good key on another bay's address | `403 { "error": "wrong_bay" }`; nothing is written |
 | A good key, the right bay, the wrong method | `405 { "error": "method_not_allowed" }` with `Allow` |
 | `POST /v1/bays/<bay>/shots` with a good key, `Content-Type: application/json`, a body `{ "records": [ ... ] }`, and the headers `Sim-Stream` and `Sim-Post` | `200 { "added", "revised", "unchanged", "conflicts" }`, the same four counts the hub of version 0 answers, sent only after the post's transaction is committed |
-| The same number of the current stream again, with the same records | `200` with the same counts as the first time; nothing is written |
+| The same number of the current stream again, with the same records | `200` with the text of the first answer, byte for byte (the four counts in the same order), also after a restart; nothing is written |
 | Any other number or stream that the rules below do not allow | `409 { "error": "<word>" }`; nothing is written |
 | A record the library refuses | `400 { "error": "unknown_layout" }`; the whole batch is refused and nothing is written. Also `400 bad_json` (the body is not JSON), `400 bad_shape` (not an object with a `records` array) and `400 bad_post_headers` (see below) |
-| A body over 32 MB | `413 { "error": "too_large" }`; nothing is written. A body not complete 30 seconds after the headers: `408 { "error": "body_timeout" }` |
+| A body over 16 MiB (16,777,216 bytes) | `413 { "error": "too_large" }`; nothing is written. A body not complete 30 seconds after the headers: `408 { "error": "body_timeout" }` |
 | A post that is not `application/json` | `415 { "error": "unsupported_media_type" }` |
 | `GET /v1/bays/<bay>/rounds` with that bay's key | `200` with that bay's rounds, in the shape `GET /v0/rounds` has: `{ "rounds": [...], "rangeShots": n, "issues": [...] }` (empty lists for a bay with no posts) |
-| A post or a read while the server waits for the writer lock or is reading its posts back; a key check the server could not make; four posts already being read | `503 { "error": "busy" }` with `Retry-After: 1`; nothing is written. Send it again after a second |
+| A post or a read while the server waits for the writer lock or is reading its posts back; a key check the server could not make; four key checks already running (nothing waits: the fifth is answered at once); four posts already being read | `503 { "error": "busy" }` with `Retry-After: 1`; nothing is written. Send it again after a second |
 | The server cannot stand behind its answers (a commit failed or its outcome is not known, or the writer connection was lost) | `503 { "error": "unavailable" }` to everything but `/healthz`, and the process ends about 100 ms later; the platform starts it again and it reads the truth back from the database. No read ever shows a post that is not committed |
 | Anything unexpected | `500 { "error": "internal" }`; the cause is not given |
 
 ## `POST /v1/bays/<bay>/shots`
 
 Request: `Content-Type: application/json`, body `{ "records": [ ... ] }` (records exactly as GSPro writes them),
-at most 32 MB, and two headers:
+at most 16 MiB (the hub of version 0 keeps its 32 MB), and two headers:
 
 - `Sim-Stream`: 8 to 64 characters of letters, digits, `-` and `_`. A bay program makes one for its data
   folder, once, for life.
@@ -167,8 +167,8 @@ Anything else in either header is `400 bad_post_headers`, answered before the bo
 
 1. The next number (the last taken plus one) of the current stream: taken.
 2. The last number taken again, of the current stream, with the same records (the same after parsing:
-   white space in the body does not matter): answered again with the counts it gave the first time, and
-   nothing is written. This is what makes a post whose answer was lost safe to send again.
+   white space in the body does not matter): answered again with the text it answered the first time, byte
+   for byte, also after the server was restarted in between, and nothing is written. This is what makes a post whose answer was lost safe to send again.
 3. Post 1 of a stream the bay has never had: taken, and that stream becomes the current one. (A bay's first
    post must be post 1 of some stream.)
 4. Everything else is `409`, and nothing is written, with one of these words:
@@ -183,8 +183,11 @@ a second copy of the bay program with its own data folder each end in a plain re
 score. The sender's side of this is in the [collector README](../collector/README.md).
 
 A `400` or `413` does not use up a number. A `200` is sent only after the post and the bay's state are
-committed in one transaction. Records are stored as text, so a restart reads back exactly what was
-ingested: the scores after a restart are the scores before it, byte for byte.
+committed in one transaction. What is stored is the post's `records` array as text, and nothing else of the
+body (a field beside `records` is not kept; a field inside a record that the library does not name is kept
+with the record). A restart reads back exactly what was ingested: the scores after a restart are the scores
+before it, byte for byte. Every post is kept for ever and the server reads all of them back at every start:
+the table and the server's memory grow with every post, and nothing trims them yet.
 
 ## `GET /v1/bays/<bay>/rounds`
 
@@ -201,5 +204,11 @@ rounds 19. There is no way yet to read all bays at once.
 - `401` and `403` mean the key or the bay is wrong: sending the same post again does not help. `409` means the
   server does not expect this stream and number: nothing sent again will help until the sender starts a new
   stream. `503` means try again.
+- Time limits, set by the server itself: 10 seconds for a request's headers, 60 seconds for a whole request,
+  5 seconds for an idle connection; a post's body must be complete 30 seconds after its headers (`408`).
 - The console shows only methods, fixed address words, status codes, bay names and counts. It never prints a
   key, a fingerprint, the database address, or anything from a record.
+- Which server starts: `npm start` runs this one only when `SIM_HUB_DATABASE_URL` is set and not empty. It
+  refuses to start (one line, nothing listens, exit code 1) when `SIM_HUB_DATABASE_URL` is set but empty,
+  and when `PORT` is set and `SIM_HUB_DATABASE_URL` is not, so a hosted start whose one variable is missing
+  never becomes the hub of one PC.

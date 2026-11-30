@@ -1,0 +1,160 @@
+// Card 13, fix round 2, sitting B2, item 14: the papers (sim/hub/RAILWAY.md, sim/hub/README.md, sim/hub/API.md, sim/collector/README.md) say what the code
+// says. Every message the owner will see is taken from the code (by running it, or from the one line that holds it) and must stand word for word in the
+// paper that quotes it; every number the papers give is read from the code. The papers are read as text only. Stand-in posts and loopback addresses only.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createCollector, CollectorError, checkBay, MAX_POST_BYTES, type PostFn } from '../src/collector.js';
+import { takeFolderLock } from '../src/folder-lock.js';
+import { createHosted, HOSTED_MAX_BODY_BYTES } from '../../hub/src/hosted.js';
+import { MAX_BODY_BYTES } from '../../hub/src/server.js';
+import { copies, removeTemps, tempDir } from './helpers.js';
+
+after(removeTemps);
+
+const read = (rel: string): string => readFileSync(new URL(rel, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const COLLECTOR = read('../README.md');
+const RAILWAY = read('../../hub/RAILWAY.md');
+const HUB = read('../../hub/README.md');
+const API = read('../../hub/API.md');
+const MAIN = read('../../hub/src/main.ts');
+const KEY = 'TESTKEYTESTKEYTESTKEYTESTKEYTESTKEYTESTKEY';
+const A = 'http://127.0.0.1:5101';
+const B = 'http://127.0.0.1:5102';
+const okPost: PostFn = async (_u, body) => ({ status: 200, body: { added: (JSON.parse(body) as { records: unknown[] }).records.length, revised: 0, unchanged: 0, conflicts: 0 } });
+/** The text of a paper with its line breaks made spaces and its runs of spaces made one, so a message that a paper wraps over two lines still matches. */
+const flat = (s: string): string => s.replace(/\s+/g, ' ');
+
+/** The message a start is refused with for a folder written by hand, found by running the start. */
+function startRefusal(sent: Record<string, unknown>, to: string, keyed: boolean): string {
+  const dir = tempDir();
+  const data = join(dir, 'data');
+  mkdirSync(data, { recursive: true });
+  const rec = copies[2]!.records[0]!;
+  writeFileSync(join(data, 'outbox.jsonl'), JSON.stringify({ record: rec }) + '\n');
+  writeFileSync(join(data, 'sent.json'), JSON.stringify(sent));
+  const c = createCollector({ gsproFile: join(dir, 'currentRound.dat'), dataDir: data, hubUrl: to, ...(keyed ? { bay: 'bay-4', bayKey: KEY } : {}), post: okPost, timer: { setInterval: () => ({}) as ReturnType<typeof setInterval>, clearInterval: () => undefined } });
+  try {
+    c.start();
+  } catch (e) {
+    assert.ok(e instanceof CollectorError, 'papers.test.ts line 42');
+    return e.message;
+  }
+  throw new Error('the start was not refused');
+}
+
+test('P1. both start refusals of a data folder stand word for word in the collector README and in RAILWAY.md, as the code prints them', () => {
+  const other = startRefusal({ cursor: 1, sent: 1, refused: 0, stream: 'abcdefgh12345678', ack: 1, covers: 0, to: A, bay: 'bay-4' }, B, true);
+  const notTied = startRefusal({ cursor: 1, sent: 1, refused: 0 }, A, true);
+  assert.match(other, /already sent shots to another server address or another bay/);
+  assert.match(notTied, /before it recorded where it sends to/);
+  for (const [name, paper] of [['collector README', flat(COLLECTOR)], ['RAILWAY.md', flat(RAILWAY)]] as const) {
+    assert.ok(paper.includes(other), `${name} holds the first refusal word for word`);
+    assert.ok(paper.includes(notTied), `${name} holds the second refusal word for word`);
+  }
+  // and it is what the program prints after its own prefix
+  assert.ok(flat(RAILWAY).includes('`sim collector did not start: `'), 'papers.test.ts line 58');
+});
+
+test('P2. the key message, the takeover messages and the status words the papers name are the code\'s', () => {
+  let keyMessage = '';
+  try {
+    checkBay('bay-4', 'SHORT');
+  } catch (e) {
+    keyMessage = (e as Error).message;
+  }
+  assert.ok(keyMessage.includes('16 to 128 characters'), 'papers.test.ts line 68');
+  assert.ok(flat(COLLECTOR).includes(keyMessage), 'the README holds the key message word for word');
+  // the takeover file: an empty one beside a lock of a process that is gone
+  const dir = tempDir();
+  mkdirSync(dir, { recursive: true });
+  const dead = spawnSync(process.execPath, ['-e', '0']).pid;
+  assert.ok(dead !== undefined && dead > 0, 'a process that has ended');
+  writeFileSync(join(dir, 'collector.lock'), `${dead} ${'a'.repeat(24)}\n`);
+  writeFileSync(join(dir, 'collector.lock.takeover'), '');
+  let said = '';
+  try {
+    takeFolderLock(dir, () => undefined);
+  } catch (e) {
+    said = (e as Error).message;
+  }
+  for (const part of ['collector.lock.takeover is empty, cannot be read, or is not text this program wrote', 'move that file out of the data folder and start again']) {
+    assert.ok(said.includes(part), `the code says: ${part}`);
+    assert.ok(flat(COLLECTOR).includes(part), `the README says: ${part}`);
+  }
+  assert.ok(flat(COLLECTOR).includes('collector.lock.takeover was left by a copy that was killed while it replaced a lock'), 'papers.test.ts line 87');
+  for (const word of ['key-refused', 'wrong-bay', 'folder-refused']) {
+    assert.ok(RAILWAY.includes(`- \`${word}\`:`), `RAILWAY.md explains ${word}`);
+    assert.ok(COLLECTOR.includes(`| \`${word}\` |`), `the README table has ${word}`);
+  }
+});
+
+test('P3. the two refused starts of main.ts stand word for word in RAILWAY.md, the hub README, and are the lines main.ts prints', () => {
+  const lines = [...MAIN.matchAll(/console\.error\('([^']*)'\)/g)].map((m) => m[1]!);
+  const empty = lines.find((l) => l.startsWith('SIM_HUB_DATABASE_URL is set but empty'));
+  const noVar = lines.find((l) => l.startsWith('PORT is set but SIM_HUB_DATABASE_URL is not'));
+  assert.ok(empty !== undefined && noVar !== undefined, 'both lines are in main.ts');
+  for (const [name, paper] of [['RAILWAY.md', flat(RAILWAY)], ['the hub README', flat(HUB)]] as const) {
+    assert.ok(paper.includes(empty), `${name} holds the empty-variable line`);
+    assert.ok(paper.includes(noVar), `${name} holds the missing-variable line`);
+  }
+  assert.ok(flat(RAILWAY).includes('sim hub listening on http://127.0.0.1:5077 (this PC only, no sign-in)'), 'papers.test.ts line 103');
+  assert.ok(MAIN.includes('`sim hub listening on http://${a.host}:${a.port} (this PC only, no sign-in)`'), 'main.ts prints that line for the hub of one PC');
+});
+
+test('P4. the numbers in the papers are the code\'s: the 8 MiB cut, the 200 records, the hosted limit, the hub limit, the health look and the timeouts', () => {
+  assert.equal(MAX_POST_BYTES, 8388608);
+  assert.ok(flat(COLLECTOR).includes('at most 200 records and at most 8 MiB (8,388,608 bytes) of body'), 'papers.test.ts line 109');
+  assert.match(readFileSync(new URL('../src/collector.ts', import.meta.url), 'utf8'), /const BATCH_RECORDS = 200;/);
+  assert.equal(HOSTED_MAX_BODY_BYTES, 16777216);
+  assert.ok(flat(API).includes('16 MiB (16,777,216 bytes)'), 'papers.test.ts line 112');
+  assert.ok(flat(HUB).includes('at most 16 MiB'), 'papers.test.ts line 113');
+  assert.equal(MAX_BODY_BYTES, 32 * 1024 * 1024, 'the hub of one PC keeps its 32 MB');
+  const hosted = createHosted({ databaseUrl: 'postgres://u:p@127.0.0.1:1/x', port: 0 });
+  const l = hosted.limits();
+  assert.equal(l.healthEveryMs, 3000);
+  assert.equal(l.maxKeyLookups, 4);
+  assert.equal(l.headersTimeoutMs, 10_000);
+  assert.equal(l.requestTimeoutMs, 60_000);
+  assert.equal(l.keepAliveTimeoutMs, 5000);
+  assert.ok(flat(API).includes('10 seconds for a request\'s headers, 60 seconds for a whole request, 5 seconds for an idle connection'), 'papers.test.ts line 122');
+  assert.ok(flat(HUB).includes('10 s for headers, 60 s for a whole request and 5 s for an idle connection'), 'papers.test.ts line 123');
+  assert.ok(flat(HUB).includes('at most 4 key checks run at once'), 'papers.test.ts line 124');
+  assert.ok(flat(API).includes('every 3 seconds'), 'papers.test.ts line 125');
+  assert.ok(flat(RAILWAY).includes('every 3 seconds'), 'papers.test.ts line 126');
+});
+
+test('P5. RAILWAY.md: the four sentences of finding 14 are right, every "step N" names a step that is there, and step 8 holds what the owner needs', () => {
+  assert.equal(RAILWAY.includes('and so does the key command (step 8)'), false, 'the key command is not step 8');
+  assert.ok(RAILWAY.includes('and so does the key command (step 7)'), 'the key command is step 7');
+  assert.equal(RAILWAY.includes('`pg` and `tsx` are all it installs'), false, 'not "all it installs"');
+  assert.ok(flat(RAILWAY).includes('plain `npm ci` in that folder also installs `typescript`'), 'a plain npm ci also installs typescript');
+  assert.equal(RAILWAY.includes('would answer for the wrong thing'), false, 'the health check sentence');
+  assert.equal(RAILWAY.includes('to where the bay PC will read it'), false, 'a place for the key is named');
+  assert.ok(flat(RAILWAY).includes('paste it into the `setx SIM_BAY_KEY` line of step 8'), 'the place for the key');
+  const headings = new Set([...RAILWAY.matchAll(/^## (\d+)\./gm)].map((m) => m[1]!));
+  for (const m of RAILWAY.matchAll(/\bsteps? (\d+)/g)) assert.ok(headings.has(m[1]!), `step ${m[1]} exists`);
+  assert.ok(flat(RAILWAY).includes('leave it empty. The repository\'s root has a settings file for another service'), 'papers.test.ts line 139');
+  const step8 = RAILWAY.slice(RAILWAY.indexOf('## 8.'), RAILWAY.indexOf('## 9.'));
+  for (const need of ['npm ci', 'A new, empty data folder', 'setx SIM_HUB_URL', 'setx SIM_BAY ', 'setx SIM_BAY_KEY', 'setx SIM_COLLECTOR_DATA', 'open a new Command Prompt', 'npm run sim:collector', 'npm run sim:scores', 'The cost of that, plainly', 'any\nprogram that user runs can read it', 'is **not copied to the server** and stays on that hub', 'withdrawn (step 7)']) {
+    assert.ok(step8.includes(need) || flat(step8).includes(flat(need)), `step 8 says: ${need}`);
+  }
+  // the root scripts the page names exist
+  const scripts = (JSON.parse(read('../../../package.json')) as { scripts: Record<string, string> }).scripts;
+  for (const name of ['sim:collector', 'sim:scores']) assert.ok(scripts[name], `${name} is a root script`);
+  assert.ok(flat(COLLECTOR).includes('npm run sim:scores'), 'papers.test.ts line 147');
+  assert.ok(COLLECTOR.includes('## Reading the scores'), 'papers.test.ts line 148');
+});
+
+test('P6. the papers name no real address and no machine path: only placeholders, this PC\'s own addresses and the settings', () => {
+  for (const [name, paper] of [['collector README', COLLECTOR], ['RAILWAY.md', RAILWAY], ['hub README', HUB], ['API.md', API]] as const) {
+    for (const m of paper.matchAll(/https?:\/\/([^\s`)<>/:"']*)/g)) {
+      const host = m[1]!;
+      assert.ok(host === '127.0.0.1' || host === 'localhost' || host === '' || host === '\\', `${name}: an address that is not this PC's: ${m[0]}`);
+    }
+    assert.equal(/[A-Za-z]:\\/.test(paper), false, `${name}: no drive-letter path`);
+    assert.equal(/\bTESTKEY|(?=[A-Za-z0-9_-]*[0-9])(?=[A-Za-z0-9_-]*[A-Z])[A-Za-z0-9_-]{40,}/.test(paper), false, `${name}: no key-like text`);
+  }
+});

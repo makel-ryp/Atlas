@@ -4,7 +4,7 @@ One page, in the order you do it. It holds no secret, no address and no project 
 you type those in yourself.
 
 **Read this first.** Every setting name below ("Root Directory", "Custom Start Command", "Healthcheck
-Path", "Generate Domain", "Deploy Latest Commit", "Public Access") is from Railway's docs as read on
+Path", "Generate Domain", "Deploy Latest Commit", "Public Access", the config file path) is from Railway's docs as read on
 2026-11-30, **not seen on screen**. If a name on your screen differs, trust the screen and tell whoever
 reads this next. Nothing here has been run on Railway or on Linux: the first deploy is the first run
 there. What the code does is in [README.md](README.md) and [API.md](API.md) (version 1).
@@ -13,7 +13,7 @@ there. What the code does is in [README.md](README.md) and [API.md](API.md) (ver
 
 In the project, have one Postgres database service (this note calls it `Postgres`; if yours is named
 otherwise, use its name in step 5). **Never add Public Access (a public address) to it.** The server
-reaches it over the project's private network, and so does the key command (step 8). The server makes
+reaches it over the project's private network, and so does the key command (step 7). The server makes
 its own tables when they are missing.
 
 ## 2. The service
@@ -23,10 +23,17 @@ New service, from the GitHub repo, on the branch **`forge-port`** (after the car
 ## 3. Its settings
 
 - **Root Directory:** `/sim`. Railway then builds only that folder: it has its own `package.json` and
-  lock file (`pg` and `tsx` are all it installs; the test database is never installed here).
+  lock file. The running server needs only `pg` and `tsx` (a test fails if any source it runs imports
+  another package). A plain `npm ci` in that folder also installs `typescript` and two type packages,
+  which the server never loads; `npm ci --omit=dev` does not. Which of the two Railway runs was not
+  seen. The test database is never installed here (it has its own package, `sim/db-test`).
 - **Start command:** `npm start`. Type it in; do not rely on Railway to guess it.
-- **Health check path:** `/healthz`. It answers `200` as soon as the database can be reached, even
-  while a second copy waits for the first to end, which is what a redeploy needs.
+- **Health check path:** `/healthz`. It answers `200` when the server's last look at its database
+  worked (it looks every 3 seconds, and once before it starts to listen) and `503` when it did not; it
+  makes no database query for a request. It answers `200` even while a second copy waits for the first
+  to end, which is what a redeploy needs.
+- **The config file path:** leave it empty. The repository's root has a settings file for another
+  service (see step 9).
 - **Automatic deployments: off** on the connected branch, so a merge into `forge-port` is not a release
   by itself. A deploy is then started by hand: on the service, **Deploy Latest Commit**.
 
@@ -39,8 +46,17 @@ sets itself; the server reads `PORT` and needs nothing from you.
 
 On the service, one variable: `SIM_HUB_DATABASE_URL`, as a **reference** to the database service's
 `DATABASE_URL`, written `${{Postgres.DATABASE_URL}}` when that service is named `Postgres`. Do not paste
-the address itself. With this variable set, `npm start` runs the hosted server; without it, it runs the
-hub that listens on one PC only, and the health check would answer for the wrong thing.
+the address itself. With this variable set, `npm start` runs the hosted server. Without it, or with it
+empty (a reference that resolved to nothing), the start is refused and nothing listens, with one line in
+the deploy log (Railway sets `PORT` itself; the lines are word for word):
+
+- the variable missing: `PORT is set but SIM_HUB_DATABASE_URL is not: a hosted start needs the database address (see sim/hub/RAILWAY.md); the hub of one PC does not use PORT`
+- the variable empty: `SIM_HUB_DATABASE_URL is set but empty: set it to the database address, or remove it to start the hub of this PC`
+
+The hub that listens on one PC only starts only when neither `SIM_HUB_DATABASE_URL` nor `PORT` is set.
+It listens on `127.0.0.1:5077`, so on Railway its health check could never pass; if a deploy log ever
+shows `sim hub listening on http://127.0.0.1:5077 (this PC only, no sign-in)`, the hosted server is
+not what is running: check this step.
 
 ## 6. The first deploy
 
@@ -52,7 +68,8 @@ Deploy it (**Deploy Latest Commit**). Then look at, in this order:
    `sim hub (hosted) listening on port <n>`, `hosted: connected to the database, waiting for the writer
    lock`, `hosted: holding the writer lock, reading posts back`, then `hosted: ready, 0 posts read back
    for 0 bays` (the number of posts is 0 only on the very first deploy). A line `hosted: database not ready (<code>), trying again` means the variable in step 5
-   does not reach the database: check the reference and the service name.
+   does not reach the database: check the reference and the service name. One of the lines of step 5
+   instead means the variable is missing or empty.
 3. **The health check passes** and the deploy goes live. If it never passes although the log says
    "listening": the server listens on all IPv4 addresses (`0.0.0.0`) only, not on IPv6, and this was not
    tested on Railway. If Railway's check or its private network needs IPv6, say so; the fix is one line
@@ -74,24 +91,102 @@ npm run keys -- list
 npm run keys -- withdraw <bay> [<number>]
 ```
 
-`<bay>` is 1 to 32 lower-case letters, digits and hyphens. `make` prints the key **once**; copy it at
-once to where the bay PC will read it, and not into a chat, a ticket or a Railway variable. The server
-keeps only a fingerprint, so a lost key is withdrawn and a new one made. `list` shows bay names, key
+`<bay>` is 1 to 32 lower-case letters, digits and hyphens. `make` prints the key **once**; select and
+copy it at once, and paste it into the `setx SIM_BAY_KEY` line of step 8 on the bay PC (not into a
+chat, an email, a ticket or a Railway variable). The server keeps only a fingerprint, so a lost key is
+withdrawn and a new one made. `list` shows bay names, key
 numbers and dates, never a key. A bay can hold two live keys, so a new key can be in use before the old
 one is withdrawn; with two, `withdraw` needs the number from `list`. A withdrawn key is refused from the
 next request on, with no restart.
 
 ## 8. The bay PC
 
-Three settings in the environment of the bay program (see the [collector README](../collector/README.md)):
+Everything here is typed on the bay PC, in a **Command Prompt** (not PowerShell), as the Windows user
+who runs GSPro. Nothing here has been run on a bay PC; the first time is yours.
 
-- `SIM_HUB_URL`: `https://<the generated domain>` (no path).
-- `SIM_BAY`: the bay's name, as in `make`.
-- `SIM_BAY_KEY`: the key.
+**What must be on the PC.** Node 22.12 or later, and a copy of this repository in a folder of your
+choice (this page calls it `<the copy>`; `cd /d <the copy>` takes a Command Prompt there). In `<the copy>`, once,
+and again after the copy is updated:
 
-Start it, play a hole, and read the scores with that key:
-`GET /v1/bays/<bay>/rounds` with `Authorization: Bearer <key>`. The status line shows `server=up`; a
-`key-refused`, `wrong-bay` or `folder-refused` word is explained in the collector README.
+```
+npm ci
+```
+
+**A new, empty data folder, for the first start with a key.** The bay program keeps its own data
+folder, and a data folder belongs to one server address and one bay for good. If it has already sent
+shots to a hub on this PC (the folder the program uses when you set nothing is the one such a run uses), or
+was used before it recorded where it sends to, it is refused at start when you point it at this server, because the shots it has
+already sent would never reach the server. So give it a folder that does not exist yet (the program
+makes it); the old one is left as it is, not deleted. The new folder sends only the shots that GSPro's
+round file holds when the program starts: a round that only the hub on this PC holds (one GSPro's file no
+longer has) is **not copied to the server** and stays on that hub. A later change of server address or
+bay needs another new folder again.
+
+**The settings, once.** In the Command Prompt, one line each (the last one has its quotes, because a
+folder name may hold a space; `%USERPROFILE%` is the signed-in user's own folder, and `sim-bay-data` a
+name for the new folder):
+
+```
+setx SIM_HUB_URL https://<the generated domain>
+setx SIM_BAY <bay>
+setx SIM_BAY_KEY <the key>
+setx SIM_COLLECTOR_DATA "%USERPROFILE%\sim-bay-data"
+```
+
+`setx` stores each value for that Windows user, so every window opened afterwards has it, and it
+survives a restart of the PC. A window that is already open does not: **open a new Command Prompt
+after the four lines.** `setx` must say that it saved the value; an error, or its help text, means it
+did not. To check, in the new window: `echo %SIM_HUB_URL%`, `echo %SIM_BAY%` and
+`echo %SIM_COLLECTOR_DATA%` show the three that are not secret. The settings are described in the
+[collector README](../collector/README.md).
+
+**The cost of that, plainly.** The key then sits in that Windows user's own settings, where any
+program that user runs can read it, and anyone who can use this PC as that user can read it. It is not
+in a file of the repository. A key that may have been seen by anyone else is withdrawn (step 7) and a
+new one made; then the `setx SIM_BAY_KEY` line is typed again, with the new key.
+
+**Start it.** In a new Command Prompt, in `<the copy>`:
+
+```
+npm run sim:collector
+```
+
+It prints `sim collector started: reads the GSPro round file, never writes it, sends to the server as bay <bay>`,
+the name of the round file it watches, and then one line of counts and states whenever one changes, for
+example `copies=12 queued=9 sent=9 refused=0 pending=0 server=up file=ok`. Leave that window open while
+GSPro runs; Ctrl+C stops it. Play a hole: the counts move and `server=up` stays.
+
+If it does not start, it prints one line, `sim collector did not start: ` and the reason, and ends. Two
+of the reasons are about the data folder (the line also says to stop the program and move the data
+folder aside; here that means: choose another new folder name in the last `setx` line, open a new window
+and start again):
+
+- `This data folder has already sent shots to another server address or another bay than the ones set now (SIM_HUB_URL, SIM_BAY). A data folder belongs to one server and one bay for good. Stop the program and move the data folder aside (it may hold shots not yet sent), then start again.`
+- `This data folder has sent or queued shots, but it was used before it recorded where it sends to (for example by a hub on this PC), so it cannot be used for a server with a key: the shots it has already sent would never reach that server. Stop the program and move the data folder aside (it may hold shots not yet sent), then start again.`
+
+**Read the scores.** In another new Command Prompt, in `<the copy>`:
+
+```
+npm run sim:scores
+```
+
+It reads the same three settings (never from what you type after the command: it refuses any
+argument, so the key is never in the window's history), asks the server for this bay's rounds and
+prints the scorecard, one line per player per round, as the other tools print one. On any answer but
+a good one it prints the status number and one plain line, nothing of the answer and never the key
+or the address: `401` is the key not accepted, `403` the key is for another bay, `503` the server is
+busy or not ready, a `3xx` a redirect (never followed), and a line that says no answer came when
+nothing was reachable.
+
+**What the three status words in the program's lines mean** (the others are in the collector README):
+
+- `key-refused`: the server answered `401`: it does not accept this key (wrong, or withdrawn). Check
+  `SIM_BAY_KEY`, or make a new key (step 7).
+- `wrong-bay`: the server answered `403`: the key is for another bay than `SIM_BAY`. Check `SIM_BAY`.
+- `folder-refused`: the server answered `409`: it does not expect this data folder. Nothing more is
+  sent until the program is restarted; it keeps reading GSPro's file. Stop it, choose another new
+  folder name in the last `setx` line, open a new window and start again (see "If something went
+  wrong" in the collector README).
 
 ## 9. A note on Railway's settings files
 

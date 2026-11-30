@@ -8,6 +8,7 @@ either the [sim hub](../hub/README.md) on the same PC, or the hosted server with
 ```bash
 npm run sim:hub         # in one window: the hub on this PC
 npm run sim:collector   # in another: this program
+npm run sim:scores      # a third: reads the scores back (see "Reading the scores")
 ```
 
 Run one copy of this program for a GSPro file. A second copy on the same data folder is refused
@@ -35,16 +36,35 @@ Read from the environment:
 - `SIM_BAY_KEY`: this bay's key, made once by the key command on the server (shown once). Letters,
   digits, `-` and `_`, 16 to 128 of them. With a key the program posts to `/v1/bays/<bay>/shots` and
   sends the key as `Authorization: Bearer`; without one it posts to `/v0/shots` as it always did.
-  The key is never printed, never written to the data folder and never part of an error. Put it in
-  the environment of this program only.
+  The key is never printed, never written to the data folder and never part of an error. A key that is
+  not 16 to 128 of those characters is refused at start with
+  `SIM_BAY_KEY is not a key this program can send: a key is 16 to 128 characters, letters, digits, - and _ only.`
+  On Windows the way to keep the three settings across a restart is `setx`, typed once in a Command
+  Prompt ([RAILWAY.md](../hub/RAILWAY.md), step 8): it stores them for that Windows user, so the key sits
+  in that user's own settings, where any program that user runs can read it. Keep it out of every file of
+  the repository, every script, chat and ticket; a key that may have been seen is withdrawn and a new
+  one made.
 - `SIM_COLLECTOR_DATA`: its own folder for the copy, the outbox, the record of what was sent, the
   refused file and the lock. Default `sim/collector/.data`, which git ignores.
+
+  **A data folder belongs to one server address and one bay for good.** `sent.json` records the address
+  it sends to (a hub on this PC at `localhost` is written as `127.0.0.1`) and, with a key, the bay;
+  never the key. At start, before GSPro's file is read or anything is sent, a folder that has sent or
+  queued shots is refused if the address or the bay set now is not the one it recorded (a key taken off,
+  or put on, counts), and so is a folder that has sent or queued shots and recorded no address (one
+  that a version from before this rule used) when the program has a key. A folder of that kind started
+  with no key is adopted as before. A folder that has sent and queued nothing takes whatever is set. A
+  hub on this PC at another port (`SIM_HUB_URL` changed) is another address, for a folder that has sent
+  to it. The two refusals are worded under [If something went wrong](#if-something-went-wrong). So the
+  first keyed start uses a new, empty folder (set `SIM_COLLECTOR_DATA` to a folder that does not exist
+  yet); see [RAILWAY.md](../hub/RAILWAY.md), step 8.
 
   **Keep or move the data folder only as a whole.** Never put back `sent.json` or `outbox.jsonl` on
   its own from a copy or a backup, and never put back a whole folder from a copy. The program cannot
   tell an older `sent.json` from an honest earlier state: it takes the shots after the position in
   that file as not yet sent and sends them again, the older versions of a shot first. Against the
-  hosted server the post numbers (below) turn that into a plain refusal; against a hub on this PC
+  hosted server the post numbers (below) turn that into a plain refusal (and a folder that recorded
+  another address or bay, or none, is refused at start, before any post); against a hub on this PC
   nothing refuses it, and the hub shows an older score for that shot until the newer version arrives
   in a later post. When a file of the data folder was lost, was put back from a copy, or is in
   doubt, there is one thing to do: [If something went wrong](#if-something-went-wrong).
@@ -73,6 +93,12 @@ the server is never followed (nothing, and no key, goes to the address it names)
 own answer counts as sent: a `200` whose body carries the four counts adding up to the batch, and
 no more than 64 KiB of an answer is read.
 
+A post holds at most 200 records and at most 8 MiB (8,388,608 bytes) of body, counted on the text as
+it is sent, and always at least one record: a batch is cut before the record that would take it over
+either limit. The hosted server takes a post of up to 16 MiB. One record that is by itself over the
+server's limit is refused (`413`) and kept in `refused.jsonl`, as any refused batch is; one record
+between 8 and 16 MiB goes alone and is taken.
+
 ### What the post number does
 
 Every post, keyed or not, carries two headers: `Sim-Stream`, a random id this data folder made once
@@ -81,6 +107,8 @@ the post now being sent, and how many waiting records it covers, are written to 
 the post is sent. So a post that reached the server but whose answer was never marked (a crash, a
 power cut) is sent again as it was: the same records under the same number, and the server answers
 it again and adds nothing, even if more shots have been queued since (they follow in the next post).
+A post already out is sent again with exactly its own count of records, whatever the 8 MiB cut would
+now say.
 
 **Against the hosted server** the number is checked, per bay. It takes only the next number of the
 stream it knows, the same number again with the same records, or post 1 of a stream it has never
@@ -119,7 +147,9 @@ if the write that follows it had to be tried again.
 
 `folder-refused` is different: after a `409` the program sends nothing more until it is restarted,
 and prints one line that points to [If something went wrong](#if-something-went-wrong).
-(It keeps reading GSPro's file and queueing, so nothing is lost while you do the step.)
+(It keeps reading GSPro's file and queueing, so nothing is lost while you do the step.) A data folder
+that cannot be used for the server set now is caught earlier still, at start: see the first case under
+"If something went wrong".
 
 - File missing (GSPro has not started a round): waits, no error.
 - A copy cut off mid-write: tried again on the next look; the status says `broken` after ten seconds.
@@ -157,6 +187,13 @@ a wait).
 - After a restart of the PC, the process id in a leftover lock may belong to some other program. The
   start is then refused, and the message says so: stop nothing; make sure no copy of this program is
   running, move `collector.lock` out of the data folder and start again.
+- A file `collector.lock.takeover` is there only while a start replaces a leftover lock. One left
+  behind by a copy that was killed at that moment refuses the start with a line that begins
+  `collector.lock.takeover is empty, cannot be read, or is not text this program wrote` (or
+  `collector.lock.takeover was left by a copy that was killed while it replaced a lock`) and says: if no
+  copy of the program is running, move that file out of the data folder and start again. While another
+  copy really is replacing the lock, the start is told `Another copy of this program is starting on this
+  data folder ... try again in a moment`, which is only that.
 - The lock covers a data folder, not the GSPro file. Two copies each with **its own** data folder are
   not stopped by it, and each posts every shot. Against the hosted server the second stream's first
   post replaces the first's as the one the server knows, and the first copy is refused with a `409` at
@@ -183,6 +220,17 @@ The cases that lead here:
 - **A second window.** On the same data folder the second copy refuses to start and changed nothing:
   close it and carry on, no step. If two copies ran with a data folder each, close both, and do the
   step for each folder.
+- **A start that is refused because of where the folder sent to.** The program prints
+  `sim collector did not start: ` and one of these two lines, before GSPro's file is read or anything
+  is sent, and ends with exit code 1:
+  - `This data folder has already sent shots to another server address or another bay than the ones set now (SIM_HUB_URL, SIM_BAY). A data folder belongs to one server and one bay for good. Stop the program and move the data folder aside (it may hold shots not yet sent), then start again.`
+  - `This data folder has sent or queued shots, but it was used before it recorded where it sends to (for example by a hub on this PC), so it cannot be used for a server with a key: the shots it has already sent would never reach that server. Stop the program and move the data folder aside (it may hold shots not yet sent), then start again.`
+
+  Either way: stop the program and keep the folder as it is, aside; start with an empty one (for the
+  server, set `SIM_COLLECTOR_DATA` to a folder that does not exist yet). The new folder sends only the
+  shots GSPro's file holds when it starts: a round that only the hub on this PC holds is not copied to
+  the server, and stays on that hub. A folder that has sent to a hub on this PC at one port, and is
+  started against a hub at another port, is refused the same way (the first line).
 - **A start that is refused.** The message says what it found ("The record of what was sent is
   damaged", "The outbox file is damaged", "do not belong together", "shorter than the record of what
   was sent", "has no record of what was sent beside it") and to move the data folder aside. A
@@ -199,6 +247,20 @@ The cases that lead here:
   here): the server does not expect this data folder. It does not say why to the program; the reasons
   are the same number with other records, an older number, a number missing, a stream it has had
   before, or a first post that is not number 1.
+
+## Reading the scores
+
+`npm run sim:scores` (`sim/cli/scores.ts`; it is a separate command, not part of this program) asks for
+this bay's rounds and prints the scorecard, in the text the other tools print one (`npm run sim:scorecard`,
+`npm run sim:replay`). It reads `SIM_HUB_URL`, `SIM_BAY` and `SIM_BAY_KEY` from the environment, never from
+its arguments (any argument is refused with one line that does not repeat it), and checks them with this
+program's own checks: plain `http` only to this PC, a key needs a bay and an `https` address, a bay needs a
+key. With a key it asks `GET /v1/bays/<bay>/rounds` of the server; with none it asks a hub on this PC
+(`GET /v0/rounds`, default `http://127.0.0.1:5077`). A redirect is never followed. It reads at most 8 MiB of
+an answer and waits at most 10 seconds. It writes nothing to disk and prints nothing of the key or the
+address. On any answer but a good `200` it prints the status number and one plain line to stderr and exits
+with 1, and never any of the answer's body; a `200` that is not the scores it knows is told the same way. A
+setting that is refused ends with 1 and one line; an argument ends with 2.
 
 ## Limits
 
