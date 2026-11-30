@@ -610,7 +610,9 @@ export function createHosted(options: HostedOptions): Hosted {
       bound = { host: a.address, port: a.port };
       log('hosted: listening, waiting for the writer lock');
       dbOk = false;
-      void lookAtDatabase();
+      // The first look is made before listen() returns, so /healthz knows something from the first request that is asked
+      // after the port is open (at most the pool's connection timeout, 5 s, when the database cannot be reached).
+      await lookAtDatabase();
       healthTimer = setInterval(() => void lookAtDatabase(), healthMs);
       healthTimer.unref();
       void attempt();
