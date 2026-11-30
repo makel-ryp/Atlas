@@ -48,7 +48,19 @@ function isMissing(e: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
-export function createFiles(dataDir: string, gsproFile: string): Files {
+/** A write that returns having written only part of its bytes is an error: the file would hold a text nobody sent. */
+function writeWhole(write: typeof writeSync, fd: number, buf: Buffer): void {
+  const n = write(fd, buf, 0, buf.length);
+  if (n !== buf.length) throw new Error(`short write: ${n} of ${buf.length} bytes`);
+}
+
+/** For tests only: `writeSync` can be replaced by one that writes less than it was given. Nothing outside the tests passes it. */
+export interface FileHooks {
+  writeSync?: typeof writeSync;
+}
+
+export function createFiles(dataDir: string, gsproFile: string, hooks: FileHooks = {}): Files {
+  const write = hooks.writeSync ?? writeSync;
   return {
     statSource() {
       try {
@@ -130,7 +142,7 @@ export function createFiles(dataDir: string, gsproFile: string): Files {
         while (left > 0) {
           const n = readSync(src, buf, 0, Math.min(buf.length, left), null);
           if (n === 0) break;
-          writeSync(dst, buf, 0, n);
+          writeWhole(write, dst, buf.subarray(0, n));
           left -= n;
         }
         fsyncSync(dst);
@@ -146,7 +158,7 @@ export function createFiles(dataDir: string, gsproFile: string): Files {
     appendDurable(name, text) {
       const fd = openSync(join(dataDir, bare(name)), 'a');
       try {
-        writeSync(fd, text);
+        writeWhole(write, fd, Buffer.from(text));
         fsyncSync(fd);
       } finally {
         closeSync(fd);
@@ -157,7 +169,7 @@ export function createFiles(dataDir: string, gsproFile: string): Files {
       const temp = `${target}.tmp`;
       const fd = openSync(temp, 'w');
       try {
-        writeSync(fd, text);
+        writeWhole(write, fd, Buffer.from(text));
         fsyncSync(fd);
       } finally {
         closeSync(fd);

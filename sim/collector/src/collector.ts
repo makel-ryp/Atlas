@@ -68,9 +68,10 @@ export type FileState = 'starting' | 'waiting' | 'not-found' | 'ok' | 'retrying'
  * up: answered well. down: no answer. redirect: a 3xx (never followed). unexpected: a 200 that is not the hub's counts, or an answer longer than the
  * sender reads. busy: 503. key-refused: 401, the key is not accepted (the batch stays; it tries again at the longest wait). wrong-bay: 403, the key is
  * for another bay (the same). folder-refused: 409, the server does not expect this data folder: nothing more is sent until the program is restarted.
- * refusing-N: any other answer.
+ * answer-pending: the program's own gate refused this send because an earlier one is still unanswered (nothing left this PC). hub-needs-restart: the PC hub answered
+ * 503 journal_unavailable, which means it takes no more shots until it is restarted. refusing-N: any other answer.
  */
-export type ServerState = 'unknown' | 'up' | 'down' | 'redirect' | 'unexpected' | 'busy' | 'key-refused' | 'wrong-bay' | 'folder-refused' | `refusing-${number}`;
+export type ServerState = 'unknown' | 'up' | 'down' | 'redirect' | 'unexpected' | 'busy' | 'key-refused' | 'wrong-bay' | 'folder-refused' | 'answer-pending' | 'hub-needs-restart' | `refusing-${number}`;
 
 export interface Status {
   /** Copies of GSPro's file read and understood since start. */
@@ -106,6 +107,8 @@ const POST_TIMEOUT_MS = 10_000;
 export const MAX_ANSWER_BYTES = 64 * 1024;
 const BAY_RE = /^[a-z0-9-]{1,32}$/;
 const KEY_RE = /^[A-Za-z0-9_-]{16,128}$/;
+/** What the program's own gate throws when it refuses a send: the one failure of a send that is not the network's (see `oneAtATime`). */
+const GATE_MESSAGE = 'a post is already out; this one was not sent';
 export const NOT_FOUND_AFTER_MS = 30_000;
 const DEFAULT_TIDY_BYTES = 1_000_000;
 
@@ -211,6 +214,11 @@ export function oneAtATime(send: PostFn): PostFn {
   };
 }
 
+/** True for the PC hub's own 503 that says its journal cannot be used until it is restarted. Any other 503 is the hub (or the server) being busy for a moment. */
+function isJournalUnavailable(body: unknown): boolean {
+  return body !== null && typeof body === 'object' && !Array.isArray(body) && (body as Record<string, unknown>).error === 'journal_unavailable';
+}
+
 /** True only for the hub's own answer: its four counts, whole numbers of zero or more, adding up to the batch. */
 export function countsAddUp(body: unknown, batchSize: number): boolean {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) return false;
@@ -239,7 +247,7 @@ export function createCollector(options: CollectorOptions): Collector {
   const now = options.now ?? Date.now;
   const timer: Timer = options.timer ?? { setInterval: (f, ms) => setInterval(f, ms), clearInterval: (h) => clearInterval(h) };
   const pollMs = options.pollMs ?? 500;
-  const outbox = new Outbox(files, options.pieceBytes ?? DEFAULT_PIECE_BYTES);
+  const outbox = new Outbox(files, options.pieceBytes ?? DEFAULT_PIECE_BYTES, now);
   const tidyOver = options.tidyOverBytes ?? DEFAULT_TIDY_BYTES;
 
   let halted = false;
@@ -381,8 +389,8 @@ export function createCollector(options: CollectorOptions): Collector {
       let res: PostResult;
       try {
         res = await post(`${base}${shotsPath}`, JSON.stringify({ records: batch }), meta);
-      } catch {
-        server = 'down';
+      } catch (e) {
+        server = e instanceof Error && e.message === GATE_MESSAGE ? 'answer-pending' : 'down';
         backoff();
         return true;
       }
@@ -423,7 +431,9 @@ export function createCollector(options: CollectorOptions): Collector {
                   : res.status === 409
                     ? 'folder-refused'
                     : res.status === 503
-                      ? 'busy'
+                      ? isJournalUnavailable(res.body)
+                        ? 'hub-needs-restart'
+                        : 'busy'
                       : `refusing-${res.status}`;
         if (server === 'folder-refused') {
           // This data folder is not the one the server expects. Nothing more is sent until the program is restarted.

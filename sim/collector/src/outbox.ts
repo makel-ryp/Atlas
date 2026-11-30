@@ -8,6 +8,10 @@ export const REFUSED_NAME = 'refused.jsonl';
 
 export const DEFAULT_PIECE_BYTES = 64 * 1024;
 
+/** After a cut-back of the outbox fails, the next try waits 1 s, then 2 s, 4 s ... at most 30 s (as the sender does between posts). */
+const CUT_WAIT_FIRST_MS = 1_000;
+const CUT_WAIT_MAX_MS = 30_000;
+
 /** A problem with the collector's own files or settings. The message is plain and never holds anything from GSPro's file. */
 export class CollectorError extends Error {
   constructor(message: string) {
@@ -78,10 +82,18 @@ export class Outbox {
   private savedGen = 0;
   /** True when a failed append could not be cut back: the outbox on the disk may be longer than `bytes`. `queue` appends nothing until a cut-back has succeeded; `load` clears it. */
   private maybeLonger = false;
+  /** How many cut-backs in a row have failed, and the time before which none is tried again. */
+  private cutFailures = 0;
+  private cutNotBefore = 0;
+  /** True when `sent.json` is known to be on the disk: the outbox is never made before it. */
+  private sentOnDisk = false;
+  /** The refused file's line for the batch whose `sent.json` write failed, so a second refusal of the same batch does not add it again. */
+  private refusalWritten: string | undefined;
 
   constructor(
     private readonly files: Files,
     private readonly pieceBytes: number = DEFAULT_PIECE_BYTES,
+    private readonly now: () => number = Date.now,
   ) {}
 
   /**
@@ -106,8 +118,12 @@ export class Outbox {
     this.bytes = 0;
     this.state = { cursor: 0, sent: 0, refused: 0, gen: 0, ack: 0, covers: 0 };
     this.maybeLonger = false; // the file is read as it is
+    this.cutFailures = 0;
+    this.cutNotBefore = 0;
+    this.refusalWritten = undefined;
 
     const sentText = this.files.readData(SENT_NAME);
+    this.sentOnDisk = sentText !== undefined;
     if (sentText !== undefined) {
       const damaged = (): never => {
         throw new CollectorError(`The record of what was sent is damaged. ${ASIDE}`);
@@ -180,6 +196,11 @@ export class Outbox {
       dropped = true;
     }
     this.bytes = res.validBytes;
+    if (sentText === undefined && res.validBytes + res.tornBytes > 0) {
+      // An outbox with no record of what was sent: the outbox is never made before `sent.json` (see `queue`), so this folder is one the merged
+      // version left (shots queued, nothing sent yet) or one that lost its `sent.json`. The program cannot tell which, so it takes neither on trust.
+      throw new CollectorError(`The outbox file has no record of what was sent beside it. ${ASIDE}`);
+    }
     if (outboxGen === this.state.gen + 1) {
       // A cleanup replaced the outbox and the write of `sent.json` did not follow (see the comment above). The position is the short lines;
       // the full records after them were queued since the cleanup and are not done.
@@ -223,8 +244,17 @@ export class Outbox {
     }
     if (fresh.length === 0) return 0;
     if (this.maybeLonger) {
+      // A cut-back that keeps failing copies the whole outbox each time: it waits between tries, as the sender does.
+      if (this.now() < this.cutNotBefore) throw new Error('the outbox is waiting before it is cut back again');
       const failed = this.cutBack();
       if (failed !== undefined) throw failed;
+    }
+    if (!this.sentOnDisk) {
+      // `sent.json` is on the disk before the outbox is first made (and carries this folder's stream from then on).
+      const next = { ...this.state, stream: this.state.stream ?? randomBytes(16).toString('hex') };
+      this.files.writeData(SENT_NAME, sentJson(next));
+      this.state = next;
+      this.sentOnDisk = true;
     }
     const text = fresh.map(([rec]) => JSON.stringify({ record: rec }) + '\n').join('');
     // On the disk before the records count as queued.
@@ -249,12 +279,16 @@ export class Outbox {
     } catch (e) {
       if (this.bytes === 0 && (e as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
         this.maybeLonger = false;
+        this.cutFailures = 0;
         return undefined;
       }
       this.maybeLonger = true;
+      this.cutFailures++;
+      this.cutNotBefore = this.now() + Math.min(CUT_WAIT_MAX_MS, CUT_WAIT_FIRST_MS * 2 ** (this.cutFailures - 1));
       return e;
     }
     this.maybeLonger = false;
+    this.cutFailures = 0;
     return undefined;
   }
 
@@ -299,17 +333,24 @@ export class Outbox {
     this.files.writeData(SENT_NAME, sentJson(next));
     this.savedGen = next.gen;
     this.state = next;
+    this.refusalWritten = undefined;
     this.waiting.splice(0, n);
   }
 
   /** The server refused the first `n` waiting records for good: keep them in the refused file and move on. */
   markRefused(n: number, status: number, at: number): void {
     const batch = this.waiting.slice(0, n);
-    this.files.appendData(REFUSED_NAME, JSON.stringify({ at, status, records: batch }) + '\n');
+    // The line goes in once: when the write of `sent.json` below fails, the batch is refused again on the next try and must not be added again.
+    const same = JSON.stringify({ status, records: batch });
+    if (this.refusalWritten !== same) {
+      this.files.appendData(REFUSED_NAME, JSON.stringify({ at, status, records: batch }) + '\n');
+      this.refusalWritten = same;
+    }
     const next = { ...this.state, cursor: this.state.cursor + n, refused: this.state.refused + n, covers: 0 };
     this.files.writeData(SENT_NAME, sentJson(next));
     this.savedGen = next.gen;
     this.state = next;
+    this.refusalWritten = undefined;
     this.waiting.splice(0, n);
   }
 

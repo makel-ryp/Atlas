@@ -408,6 +408,7 @@ test('R8a. a cut-short last outbox line is dropped and one fixed line says so', 
   const data = join(dir, 'data');
   mkdirSync(data);
   const rec = JSON.stringify({ record: copies[2]!.records[0] });
+  writeFileSync(join(data, 'sent.json'), '{"cursor":0,"sent":0,"refused":0}'); // an outbox is never without its record of what was sent (card 13, part 4)
   writeFileSync(join(data, 'outbox.jsonl'), rec + '\n' + rec.slice(0, 40));
   const out: string[] = [];
   const c = startProgram(

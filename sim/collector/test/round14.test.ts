@@ -14,6 +14,11 @@ afterEach(closeAll);
 after(removeTemps);
 
 const rec = (id: string, state: string): ShotRecord => ({ ShotID: id, PlayerName: 'ZZTEST-A', State: state }) as unknown as ShotRecord;
+/** A clock the test moves: the outbox waits between failed cut-backs by it (1 s, 2 s, 4 s ... 30 s), so a test that wants the next try moves it past the longest wait. */
+function clock(): { now: () => number; later: () => void } {
+  let t = 5_000_000;
+  return { now: () => t, later: () => void (t += 31_000) };
+}
 const label = (r: ShotRecord): string => `${r.ShotID}:${(r as unknown as { State: string }).State}`;
 
 // ---- a Files that can be cut at the next write of a file ----
@@ -173,7 +178,10 @@ test('E1. the write of sent.json fails once inside a cleanup, the same object go
   assert.equal(b.sent, 3);
   assert.equal(b.refused, 0);
   const sentText = readFileSync(join(data, SENT_NAME), 'utf8');
-  assert.deepEqual(JSON.parse(sentText), { cursor: 3, sent: 3, refused: 0, gen: 1 }, 'sent.json carries the generation of the outbox, the position is the short lines');
+  const sentFields = JSON.parse(sentText) as Record<string, unknown>;
+  assert.match(String(sentFields.stream), /^[A-Za-z0-9_-]{8,64}$/, 'the folder has its stream (made before the outbox was first made)');
+  delete sentFields.stream;
+  assert.deepEqual(sentFields, { cursor: 3, sent: 3, refused: 0, gen: 1, ack: 0, covers: 0 }, 'sent.json carries the generation of the outbox, the position is the short lines');
   const outText = readFileSync(join(data, OUTBOX_NAME), 'utf8');
   const c = new Outbox(real);
   c.load();
@@ -726,7 +734,10 @@ test('F2. a start whose own repair write fails: that load throws; the next load 
   c.load();
   assert.equal(c.pending, 0, 'the next load repairs and nothing acknowledged waits');
   assert.equal(c.sent, 5);
-  assert.deepEqual(JSON.parse(readFileSync(join(data, SENT_NAME), 'utf8')), { cursor: 3, sent: 5, refused: 0, gen: 1 });
+  const sentFields = JSON.parse(readFileSync(join(data, SENT_NAME), 'utf8')) as Record<string, unknown>;
+  assert.match(String(sentFields.stream), /^[A-Za-z0-9_-]{8,64}$/);
+  delete sentFields.stream;
+  assert.deepEqual(sentFields, { cursor: 3, sent: 5, refused: 0, gen: 1, ack: 0, covers: 0 });
 });
 
 function landedFiles(dir: string): { real: Files; cut: Cutting; text: () => string } {
@@ -778,17 +789,20 @@ test('G2. part of the text lands (half of the first line, no newline) and the ca
 test('G3. the cut-back fails too: the next queue appends nothing and throws; when the cut-back can succeed again, the one after appends once; at no point does the file hold a record twice', () => {
   const dir = tempDir();
   const { real, cut, text } = landedFiles(dir);
-  const a = new Outbox(cut);
+  const clk = clock();
+  const a = new Outbox(cut, undefined, clk.now);
   a.load();
   cut.arm({ file: OUTBOX_NAME, op: 'append', variant: 'landed' });
   cut.failCutBack = true;
   assert.throws(() => a.queue([rec('A', 'r1')]), /cut off here/);
   assert.equal(occurrences(text(), 'A'), 1, 'the landed copy is still there, once');
   const stuck = text();
+  clk.later(); // a failed cut-back waits before it is tried again (that wait is tested in round16.test.ts, C1)
   assert.throws(() => a.queue([rec('A', 'r1')]), /cut-back failed/, 'the next queue throws');
   assert.equal(text(), stuck, 'and appends nothing');
   assert.equal(a.pending, 0);
   cut.failCutBack = false;
+  clk.later();
   assert.equal(a.queue([rec('A', 'r1')]), 1, 'the one after cuts back and appends once');
   assert.equal(occurrences(text(), 'A'), 1, 'the file holds the record once');
   const b = new Outbox(real);
@@ -836,7 +850,8 @@ for (const how of ['landed', 'torn'] as const) {
   test(`H1. the append ${how === 'landed' ? 'lands (all of the text)' : 'lands in part (half of the first line)'} and throws, and the cut-back fails with ENOENT while the object has counted bytes: the next queue appends nothing until a cut-back succeeds; after it does the file is what the object counted plus the one new append, no record is in it twice, and a fresh Outbox loads it with nothing acknowledged waiting`, () => {
     const dir = tempDir();
     const { real, cut, text } = landedFiles(dir);
-    const a = new Outbox(cut);
+    const clk = clock();
+    const a = new Outbox(cut, undefined, clk.now);
     a.load();
     assert.equal(a.queue([rec('A', 'r1')]), 1);
     a.markSent(1);
@@ -846,9 +861,11 @@ for (const how of ['landed', 'torn'] as const) {
     cut.cutBackCode = 'ENOENT'; // the outbox is there, but the cut-back is told it is not (its temporary file gone before the rename, the folder not reachable for a moment)
     assert.throws(() => a.queue([rec('B', 'r1')]), /cut off here/);
     const stuck = text();
+    clk.later();
     assert.throws(() => a.queue([rec('B', 'r1')]), /cut-back failed/, 'the next queue does not append while the cut-back fails');
     assert.equal(text(), stuck, 'nothing was appended');
     cut.failCutBack = false;
+    clk.later();
     assert.equal(a.queue([rec('B', 'r1')]), 1);
     assert.equal(text(), counted + JSON.stringify({ record: rec('B', 'r1') }) + String.fromCharCode(10), 'the file is what the object had counted plus the one new append');
     assert.equal(occurrences(text(), 'B'), 1, 'no record is in the file twice');
@@ -873,13 +890,15 @@ test('H2. ENOENT with nothing counted (bytes 0) is still not an error: the first
 test('H3. load clears the memory of a failed cut-back: after a cut-back has failed, load is called on the same object; with keepPrefix still failing, the next queue appends at once and does not try a cut-back first', () => {
   const dir = tempDir();
   const { text, cut } = landedFiles(dir);
-  const a = new Outbox(cut);
+  const clk = clock();
+  const a = new Outbox(cut, undefined, clk.now);
   a.load();
   assert.equal(a.queue([rec('A', 'r1')]), 1);
   a.markSent(1);
   cut.arm({ file: OUTBOX_NAME, op: 'append', variant: 'landed' });
   cut.failCutBack = true;
   assert.throws(() => a.queue([rec('B', 'r1')]), /cut off here/);
+  clk.later();
   assert.throws(() => a.queue([rec('C', 'r1')]), /cut-back failed/, 'the flag is set: a cut-back is tried first and fails');
   a.load(); // the file is read as it is (B landed and waits)
   assert.equal(a.queue([rec('C', 'r1')]), 1, 'after a load the next queue appends at once, with keepPrefix still failing');
@@ -889,7 +908,8 @@ test('H3. load clears the memory of a failed cut-back: after a cut-back has fail
 test('H4. the cut-back fails with ENOENT before anything has been acknowledged (the position is 0, bytes is more than 0): two shots queued and none acknowledged, then a third whose append lands and throws: the next queue appends nothing until a cut-back succeeds, and no record is in the file twice', () => {
   const dir = tempDir();
   const { real, cut, text } = landedFiles(dir);
-  const a = new Outbox(cut);
+  const clk = clock();
+  const a = new Outbox(cut, undefined, clk.now);
   a.load();
   assert.equal(a.queue([rec('S1', 'r1'), rec('S2', 'r1')]), 2);
   const counted = text();
@@ -898,9 +918,11 @@ test('H4. the cut-back fails with ENOENT before anything has been acknowledged (
   cut.cutBackCode = 'ENOENT';
   assert.throws(() => a.queue([rec('S3', 'r1')]), /cut off here/);
   const stuck = text();
+  clk.later();
   assert.throws(() => a.queue([rec('S3', 'r1')]), /cut-back failed/, 'the next queue does not append while the cut-back fails');
   assert.equal(text(), stuck, 'nothing was appended');
   cut.failCutBack = false;
+  clk.later();
   assert.equal(a.queue([rec('S3', 'r1')]), 1);
   assert.equal(text(), counted + JSON.stringify({ record: rec('S3', 'r1') }) + String.fromCharCode(10), 'the file is what the object had counted plus the one new append');
   for (const id of ['S1', 'S2', 'S3']) assert.equal(occurrences(text(), id), 1, `${id} is in the file once`);

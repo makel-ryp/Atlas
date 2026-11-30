@@ -1298,7 +1298,7 @@ function startScriptViolations(script: string | undefined): string[] {
 
 /** The files the bay program's side is made of: the exact names, in each of the two folders. A new file, a file of another kind (.js, .mts, .cts, .json, anything) and a removed one are each a finding that names the file. */
 const EXPECTED_FILES = {
-  collector: ['collector.ts', 'files.ts', 'main.ts', 'outbox.ts', 'program.ts'],
+  collector: ['collector.ts', 'files.ts', 'folder-lock.ts', 'main.ts', 'outbox.ts', 'program.ts'],
   core: ['book.ts', 'command.ts', 'format.ts', 'index.ts', 'parse.ts', 'recording.ts', 'text.ts'],
 };
 
@@ -1510,7 +1510,9 @@ const EXPECTED_SIDE = {
   "processMembers": [
     "env",
     "exit",
-    "on"
+    "kill",
+    "on",
+    "pid"
   ],
   "metaMembers": [
     "url"
@@ -1528,6 +1530,12 @@ const EXPECTED_IMPORTS: Record<string, string[]> = {
     "import { appendFileSync, closeSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync, writeSync } from 'node:fs';",
     "import { join } from 'node:path';"
   ],
+  "folder-lock.ts": [
+    "import { closeSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs';",
+    "import { randomBytes } from 'node:crypto';",
+    "import { join } from 'node:path';",
+    "import { CollectorError } from './outbox.js';"
+  ],
   "main.ts": [
     "import { startProgram } from './program.js';"
   ],
@@ -1540,7 +1548,8 @@ const EXPECTED_IMPORTS: Record<string, string[]> = {
     "import { homedir } from 'node:os';",
     "import { dirname, join } from 'node:path';",
     "import { fileURLToPath } from 'node:url';",
-    "import { CollectorError, createCollector, statusLine, type Collector, type CollectorOptions } from './collector.js';"
+    "import { CollectorError, createCollector, statusLine, type Collector, type CollectorOptions } from './collector.js';",
+    "import { takeFolderLock, type FolderLock } from './folder-lock.js';"
   ]
 };
 
@@ -1552,7 +1561,7 @@ const EXPECTED_LINKS = {
   "passCallsFlush": "const sendOk = await flushStage();",
   "fetchStatement": "const res = await fetch(url, { method: 'POST', headers, body, redirect: 'manual', signal: AbortSignal.timeout(POST_TIMEOUT_MS), });",
   "timerStatement": "handle = timer.setInterval(() => { tick().catch((e: unknown) => { if (e instanceof CollectorError) options.onError?.(e); }); }, pollMs);",
-  "startProgramBody": "const gsproFile = env.SIM_GSPRO_FILE || defaultGsproFile(env); const hubUrl = env.SIM_HUB_URL || 'http://127.0.0.1:5077'; const dataDir = env.SIM_COLLECTOR_DATA || join(dirname(fileURLToPath(import.meta.url)), '..', '.data'); const bay = env.SIM_BAY; const bayKey = env.SIM_BAY_KEY; let announced = false; try { const collector = createCollector({ gsproFile, dataDir, hubUrl, bay, bayKey, onStatus: (s) => { if (announced) io.log(statusLine(s)); }, onEvent: (e) => { if (e === 'not-found') io.log(watchingLine(gsproFile)); else if (e === 'folder-refused') io.log(FOLDER_REFUSED_LINE); else io.log('sim collector: one unfinished line at the end of the outbox was dropped'); }, onError: (e) => { io.error(`sim collector stopped: ${e.message}`); io.exit(1); }, ...overrides, }); collector.start(); announced = true; io.log(bayKey?.trim() ? `sim collector started: reads the GSPro round file, never writes it, sends to the server as bay ${bay}` : 'sim collector started: reads the GSPro round file, never writes it, sends to this PC only'); io.log(watchingLine(gsproFile)); io.log(statusLine(collector.status())); return collector; } catch (e) { if (e instanceof CollectorError) { io.error(`sim collector did not start: ${e.message}`); } else { const code = (e as { code?: unknown } | null)?.code; const name = e instanceof Error ? e.name : 'Error'; io.error(`sim collector did not start: ${name}${typeof code === 'string' ? ` ${code}` : ''}`); } io.exit(1); return undefined; }",
+  "startProgramBody": "const gsproFile = env.SIM_GSPRO_FILE || defaultGsproFile(env); const hubUrl = env.SIM_HUB_URL || 'http://127.0.0.1:5077'; const dataDir = env.SIM_COLLECTOR_DATA || join(dirname(fileURLToPath(import.meta.url)), '..', '.data'); const bay = env.SIM_BAY; const bayKey = env.SIM_BAY_KEY; let announced = false; let lock: FolderLock | undefined; try { const collector = createCollector({ gsproFile, dataDir, hubUrl, bay, bayKey, onStatus: (s) => { if (announced) io.log(statusLine(s)); }, onEvent: (e) => { if (e === 'not-found') io.log(watchingLine(gsproFile)); else if (e === 'folder-refused') io.log(FOLDER_REFUSED_LINE); else io.log('sim collector: one unfinished line at the end of the outbox was dropped'); }, onError: (e) => { lock?.release(); io.error(`sim collector stopped: ${e.message}`); io.exit(1); }, ...overrides, }); lock = takeFolderLock(overrides.dataDir ?? dataDir, (line) => io.log(line)); collector.start(); announced = true; io.log(bayKey?.trim() ? `sim collector started: reads the GSPro round file, never writes it, sends to the server as bay ${bay}` : 'sim collector started: reads the GSPro round file, never writes it, sends to this PC only'); io.log(watchingLine(gsproFile)); io.log(statusLine(collector.status())); return { ...collector, stop: async () => { await collector.stop(); lock?.release(); } }; } catch (e) { lock?.release(); if (e instanceof CollectorError) { io.error(`sim collector did not start: ${e.message}`); } else { const code = (e as { code?: unknown } | null)?.code; const name = e instanceof Error ? e.name : 'Error'; io.error(`sim collector did not start: ${name}${typeof code === 'string' ? ` ${code}` : ''}`); } io.exit(1); return undefined; }",
   "mainTs": "import { startProgram } from './program.js'; const collector = startProgram(process.env, { log: (l) => console.log(l), error: (l) => console.error(l), exit: (n) => process.exit(n), }); if (collector) { for (const sig of ['SIGINT', 'SIGTERM'] as const) { process.on(sig, () => void collector.stop().then(() => process.exit(0))); } }"
 };
 

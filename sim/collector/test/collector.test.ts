@@ -481,9 +481,9 @@ test('11b. the file removed while running is not an error', async () => {
 test('12. a crash between the post and the sent mark: after a restart the batch is sent again and the server says unchanged', async () => {
   const { url } = await startHub(tempDir());
   const r = rig(url);
-  // the second write of sent.json: the first one is the count that is on the disk before the post, the second one marks the answer
+  // the third write of sent.json: the first is made before the outbox is first made, the second is the count that is on the disk before the post, the third marks the answer
   let sentWrites = 0;
-  const spy = spyFiles(createFiles(r.data, r.gspro), (m, name) => m === 'writeData' && name === 'sent.json' && ++sentWrites === 2);
+  const spy = spyFiles(createFiles(r.data, r.gspro), (m, name) => m === 'writeData' && name === 'sent.json' && ++sentWrites === 3);
   const a = r.make({ files: spy.files });
   r.writeCopy(1);
   await a.tick();
@@ -574,6 +574,7 @@ test('15. a torn last line of the outbox is dropped on start; a damaged line els
   const files = createFiles(r.data, r.gspro);
   files.ensureDataDir();
   const rec = JSON.stringify({ record: copies[2]!.records[0] });
+  writeFileSync(join(r.data, 'sent.json'), '{"cursor":0,"sent":0,"refused":0}'); // an outbox is never without its record of what was sent (card 13, part 4)
   writeFileSync(join(r.data, 'outbox.jsonl'), rec + '\n' + rec.slice(0, 30));
   const c = r.make({ post: async () => ({ status: 500 }) });
   await c.tick();
@@ -581,6 +582,7 @@ test('15. a torn last line of the outbox is dropped on start; a damaged line els
   assert.equal(readFileSync(join(r.data, 'outbox.jsonl'), 'utf8'), rec + '\n');
   const r2 = rig('http://127.0.0.1:1');
   createFiles(r2.data, r2.gspro).ensureDataDir();
+  writeFileSync(join(r2.data, 'sent.json'), '{"cursor":0,"sent":0,"refused":0}');
   writeFileSync(join(r2.data, 'outbox.jsonl'), 'garbage\n' + rec + '\n');
   const c2 = r2.make();
   await assert.rejects(c2.tick(), (e: Error) => /outbox/.test(e.message) && !e.message.includes('garbage') && !/delete/i.test(e.message));

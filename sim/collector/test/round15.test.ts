@@ -201,6 +201,8 @@ test('S5. a sent.json from the merged version, with no stream, is given one befo
   old.load();
   old.queue(synth(3) as never);
   old.markSent(3);
+  // the outbox now makes sent.json with a stream before its first line; the merged version's file had none, so it is written as it was
+  writeFileSync(join(r.data, SENT_NAME), '{"cursor":3,"sent":3,"refused":0}');
   assert.equal('stream' in sentJson(r.data), false, 'control: the old file has no stream');
   const held = heldPost();
   const seen: Array<Record<string, unknown>> = [];

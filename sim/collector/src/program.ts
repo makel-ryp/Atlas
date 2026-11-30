@@ -2,6 +2,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CollectorError, createCollector, statusLine, type Collector, type CollectorOptions } from './collector.js';
+import { takeFolderLock, type FolderLock } from './folder-lock.js';
 
 export interface Io {
   log(line: string): void;
@@ -35,6 +36,7 @@ export function startProgram(env: Env, io: Io, overrides: Partial<CollectorOptio
   const bay = env.SIM_BAY;
   const bayKey = env.SIM_BAY_KEY;
   let announced = false;
+  let lock: FolderLock | undefined;
   try {
     const collector = createCollector({
       gsproFile,
@@ -51,19 +53,23 @@ export function startProgram(env: Env, io: Io, overrides: Partial<CollectorOptio
         else io.log('sim collector: one unfinished line at the end of the outbox was dropped');
       },
       onError: (e) => {
+        lock?.release();
         io.error(`sim collector stopped: ${e.message}`);
         io.exit(1);
       },
       ...overrides,
     });
+    // One copy per data folder: a second one is refused here, before the folder is read or changed.
+    lock = takeFolderLock(overrides.dataDir ?? dataDir, (line) => io.log(line));
     collector.start();
     announced = true;
     // Only after createCollector has accepted them, so the bay's name is a plain name here; the key is never printed.
     io.log(bayKey?.trim() ? `sim collector started: reads the GSPro round file, never writes it, sends to the server as bay ${bay}` : 'sim collector started: reads the GSPro round file, never writes it, sends to this PC only');
     io.log(watchingLine(gsproFile));
     io.log(statusLine(collector.status()));
-    return collector;
+    return { ...collector, stop: async () => { await collector.stop(); lock?.release(); } };
   } catch (e) {
+    lock?.release();
     if (e instanceof CollectorError) {
       io.error(`sim collector did not start: ${e.message}`);
     } else {
