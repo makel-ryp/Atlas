@@ -20,6 +20,10 @@ function watchingLine(file: string): string {
   return `sim collector watching this round file: ${file}`;
 }
 
+/** The one line given when the server answers 409. It names the step the README gives; it holds nothing from the file and no key. */
+const FOLDER_REFUSED_LINE =
+  'sim collector: the server does not expect this data folder, so nothing more is sent. Stop the program, move the whole data folder aside and start again with an empty one (see "If something went wrong" in the collector README).';
+
 /**
  * Starts the collector from the environment and prints counts and states only, never a name, an id or anything else
  * from GSPro's file. Returns the collector, or undefined after printing why it did not start and asking to exit.
@@ -28,17 +32,22 @@ export function startProgram(env: Env, io: Io, overrides: Partial<CollectorOptio
   const gsproFile = env.SIM_GSPRO_FILE || defaultGsproFile(env);
   const hubUrl = env.SIM_HUB_URL || 'http://127.0.0.1:5077';
   const dataDir = env.SIM_COLLECTOR_DATA || join(dirname(fileURLToPath(import.meta.url)), '..', '.data');
+  const bay = env.SIM_BAY;
+  const bayKey = env.SIM_BAY_KEY;
   let announced = false;
   try {
     const collector = createCollector({
       gsproFile,
       dataDir,
       hubUrl,
+      bay,
+      bayKey,
       onStatus: (s) => {
         if (announced) io.log(statusLine(s));
       },
       onEvent: (e) => {
         if (e === 'not-found') io.log(watchingLine(gsproFile));
+        else if (e === 'folder-refused') io.log(FOLDER_REFUSED_LINE);
         else io.log('sim collector: one unfinished line at the end of the outbox was dropped');
       },
       onError: (e) => {
@@ -49,7 +58,8 @@ export function startProgram(env: Env, io: Io, overrides: Partial<CollectorOptio
     });
     collector.start();
     announced = true;
-    io.log('sim collector started: reads the GSPro round file, never writes it, sends to this PC only');
+    // Only after createCollector has accepted them, so the bay's name is a plain name here; the key is never printed.
+    io.log(bayKey?.trim() ? `sim collector started: reads the GSPro round file, never writes it, sends to the server as bay ${bay}` : 'sim collector started: reads the GSPro round file, never writes it, sends to this PC only');
     io.log(watchingLine(gsproFile));
     io.log(statusLine(collector.status()));
     return collector;

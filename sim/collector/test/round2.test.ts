@@ -326,15 +326,15 @@ test('R6g. a collector with a small piece size starts from a full outbox, queues
 
 // ---- F: the status says why ----
 
-test('R7. 403, 415, 503 (with and without Retry-After) and 500: the status word, the wait, and nothing lost', async () => {
+test('R7. 404, 415, 503 (with and without Retry-After) and 500: the status word, the wait, and nothing lost', async () => {
   const rows: Array<[number, number | undefined, string, number]> = [
-    [403, undefined, 'refusing-403', 1000],
+    [404, undefined, 'refusing-404', 1000],
     [415, undefined, 'refusing-415', 1000],
     [500, undefined, 'refusing-500', 1000],
     [503, undefined, 'busy', 1000],
     [503, 20, 'busy', 20_000],
     [503, 120, 'busy', 30_000],
-    [403, 7, 'refusing-403', 7_000],
+    [404, 7, 'refusing-404', 7_000],
     [500, 3, 'refusing-500', 3_000],
   ];
   for (const [status, retryAfterSec, word, wait] of rows) {

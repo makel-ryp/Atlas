@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createHub, type Hub } from '../../hub/src/server.js';
 import { loadRecording, type Copy } from '../../core/src/index.js';
-import { createCollector, defaultPost, type Collector, type CollectorOptions, type PostFn, type PostResult } from '../src/collector.js';
+import { createCollector, defaultPost, type Collector, type CollectorOptions, type PostFn, type PostMeta, type PostResult } from '../src/collector.js';
 import type { Files } from '../src/files.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -106,11 +106,11 @@ export const overlapLog: string[] = [];
  */
 export function counted(inner: PostFn, allowOverlap = false): PostFn {
   let inflight = 0;
-  return async (url, body) => {
+  return async (url, body, meta) => {
     if (!allowOverlap && inflight >= 1) overlapLog.push(OVERLAP_MESSAGE);
     inflight++;
     try {
-      return await inner(url, body);
+      return await inner(url, body, meta);
     } finally {
       inflight--;
     }
@@ -183,8 +183,8 @@ export function rig(hubUrl: string, strict = true): Rig {
     },
     make(extra = {}) {
       const { allowOverlap, ...options } = extra;
-      const own: PostFn = async (url, body) => {
-        const out = await defaultPost(url, body);
+      const own: PostFn = async (url, body, meta) => {
+        const out = await defaultPost(url, body, meta);
         const size = (JSON.parse(body).records as unknown[]).length;
         r.posted.push(size);
         r.answers.push(out);
@@ -337,6 +337,8 @@ export function manualTimer(): ManualTimer {
 }
 
 export interface HeldCall {
+  /** The stream and the number the program gave this post. */
+  meta: PostMeta | undefined;
   ids: string[];
   size: number;
   ended: boolean;
@@ -362,10 +364,11 @@ export function heldPost(): HeldPost {
     calls: [],
     inflight: 0,
     maxInflight: 0,
-    post: (_url, body) =>
+    post: (_url, body, meta) =>
       new Promise<PostResult>((resolve) => {
         const recs = (JSON.parse(body) as { records: Array<{ ShotID: string }> }).records;
         const call: HeldCall = {
+          meta,
           ids: recs.map((x) => x.ShotID),
           size: recs.length,
           ended: false,

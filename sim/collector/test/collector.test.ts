@@ -481,7 +481,9 @@ test('11b. the file removed while running is not an error', async () => {
 test('12. a crash between the post and the sent mark: after a restart the batch is sent again and the server says unchanged', async () => {
   const { url } = await startHub(tempDir());
   const r = rig(url);
-  const spy = spyFiles(createFiles(r.data, r.gspro), (m, name) => m === 'writeData' && name === 'sent.json');
+  // the second write of sent.json: the first one is the count that is on the disk before the post, the second one marks the answer
+  let sentWrites = 0;
+  const spy = spyFiles(createFiles(r.data, r.gspro), (m, name) => m === 'writeData' && name === 'sent.json' && ++sentWrites === 2);
   const a = r.make({ files: spy.files });
   r.writeCopy(1);
   await a.tick();

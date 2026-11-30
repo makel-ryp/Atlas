@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { ShotRecord } from '../../core/src/index.js';
 import type { Files } from './files.js';
 
@@ -25,13 +25,26 @@ interface SentRecord {
   refused: number;
   /** Which cleanup of the outbox this record goes with: 0 for a folder never cleaned (and for a record written without the field). */
   gen: number;
+  /** This data folder's stream, made once, before the first post (a record from the merged version has none until then). The server numbers each bay's posts per stream. */
+  stream?: string;
+  /** The last post number the server acknowledged in this stream: 0 for none. The next post is ack + 1. */
+  ack: number;
+  /** How many records the post now being sent covers, written before it is sent; 0 when none is out. A start that finds more than 0 sends exactly those records again under the number ack + 1. */
+  covers: number;
 }
+
+/** What the server accepts as a stream (Sim-Stream). */
+const STREAM_RE = /^[A-Za-z0-9_-]{8,64}$/;
+/** The server's own limit on a post number (Sim-Post). */
+const MAX_POST_NUMBER = 999_999_999;
 
 const BELONG = `The outbox file and the record of what was sent do not belong together. ${ASIDE}`;
 
 /** The text of `sent.json`. The generation is written only from generation 1 on: a folder never cleaned has the file it always had. */
 function sentJson(s: SentRecord): string {
-  return JSON.stringify(s.gen === 0 ? { cursor: s.cursor, sent: s.sent, refused: s.refused } : { cursor: s.cursor, sent: s.sent, refused: s.refused, gen: s.gen });
+  const old = s.gen === 0 ? { cursor: s.cursor, sent: s.sent, refused: s.refused } : { cursor: s.cursor, sent: s.sent, refused: s.refused, gen: s.gen };
+  // A record with no stream is the one the merged version wrote, field for field; the stream, the number and the count come with the first post.
+  return JSON.stringify(s.stream === undefined ? old : { ...old, stream: s.stream, ack: s.ack, covers: s.covers });
 }
 
 function fingerprint(record: ShotRecord): string {
@@ -45,7 +58,8 @@ function fingerprint(record: ShotRecord): string {
  *   rewritten to short lines only by `tidy`. An outbox written by `tidy` begins with one header line, `{"gen":n}`,
  *   the number of that cleanup; an outbox with no header is generation 0. The header is not a shot and is not counted.
  * - `sent.json`: how far into the outbox the work has got (`cursor`, the counts) and the generation (`gen`) of the
- *   outbox that position belongs to, written to a temporary file and renamed.
+ *   outbox that position belongs to, written to a temporary file and renamed. It also holds the data folder's `stream`, the
+ *   last post number the server acknowledged (`ack`) and how many records the post now being sent covers (`covers`).
  * - `refused.jsonl`: batches the server refused for good. The program never clears it.
  * A record is in the outbox once. It is marked done only after the server has answered for it.
  *
@@ -59,7 +73,7 @@ export class Outbox {
   private seen = new Map<string, string>();
   private waiting: ShotRecord[] = [];
   private bytes = 0;
-  private state: SentRecord = { cursor: 0, sent: 0, refused: 0, gen: 0 };
+  private state: SentRecord = { cursor: 0, sent: 0, refused: 0, gen: 0, ack: 0, covers: 0 };
   /** The generation `sent.json` is known to hold on the disk (set by `load`, and by each write of `sent.json` that succeeds). */
   private savedGen = 0;
   /** True when a failed append could not be cut back: the outbox on the disk may be longer than `bytes`. `queue` appends nothing until a cut-back has succeeded; `load` clears it. */
@@ -90,7 +104,7 @@ export class Outbox {
     this.seen = new Map();
     this.waiting = [];
     this.bytes = 0;
-    this.state = { cursor: 0, sent: 0, refused: 0, gen: 0 };
+    this.state = { cursor: 0, sent: 0, refused: 0, gen: 0, ack: 0, covers: 0 };
     this.maybeLonger = false; // the file is read as it is
 
     const sentText = this.files.readData(SENT_NAME);
@@ -108,7 +122,17 @@ export class Outbox {
       if (!p || !Number.isSafeInteger(p.cursor) || !Number.isSafeInteger(p.sent) || !Number.isSafeInteger(p.refused) || p.cursor! < 0) return damaged();
       const gen = p.gen === undefined ? 0 : p.gen; // a record written without the field is generation 0
       if (!Number.isSafeInteger(gen) || gen < 0) return damaged();
-      this.state = { cursor: p.cursor!, sent: p.sent!, refused: p.refused!, gen };
+      let stream: string | undefined;
+      let ack = 0;
+      let covers = 0;
+      if (p.stream !== undefined || p.ack !== undefined || p.covers !== undefined) {
+        // the three come together
+        if (typeof p.stream !== 'string' || !STREAM_RE.test(p.stream) || !Number.isSafeInteger(p.ack) || p.ack! < 0 || p.ack! >= MAX_POST_NUMBER || !Number.isSafeInteger(p.covers) || p.covers! < 0) return damaged();
+        stream = p.stream;
+        ack = p.ack!;
+        covers = p.covers!;
+      }
+      this.state = { cursor: p.cursor!, sent: p.sent!, refused: p.refused!, gen, stream, ack, covers };
     }
 
     let index = 0; // the lines that count: every line but the header
@@ -160,14 +184,14 @@ export class Outbox {
       // A cleanup replaced the outbox and the write of `sent.json` did not follow (see the comment above). The position is the short lines;
       // the full records after them were queued since the cleanup and are not done.
       if (shortAfterRecord) throw new CollectorError(`The outbox file is damaged. ${ASIDE}`);
-      this.state = { cursor: shortCount, sent: this.state.sent, refused: this.state.refused, gen: outboxGen };
+      this.state = { ...this.state, cursor: shortCount, gen: outboxGen };
       this.waiting = afterShorts;
       this.files.writeData(SENT_NAME, sentJson(this.state));
     } else if (outboxGen !== this.state.gen) {
       throw new CollectorError(BELONG);
     }
     this.savedGen = this.state.gen;
-    if (this.state.cursor > index) {
+    if (this.state.cursor > index || this.state.covers > this.waiting.length) {
       throw new CollectorError(`The outbox file is shorter than the record of what was sent. ${ASIDE}`);
     }
     return { droppedLine: dropped };
@@ -237,8 +261,11 @@ export class Outbox {
   /**
    * The next records to send, in order, up to `max`. It stops just before a record whose ShotID is already in
    * the batch: the hub would refuse the second version as a duplicate, so the later version goes in the next post.
+   * When a post is out (its count is on the disk), the batch is exactly the records that count covers, however many more wait: the same
+   * body again under the same number, which is what the server answers again instead of refusing.
    */
   batch(max: number): ShotRecord[] {
+    if (this.state.covers > 0) return this.waiting.slice(0, this.state.covers);
     const out: ShotRecord[] = [];
     const ids = new Set<string>();
     for (const rec of this.waiting) {
@@ -249,9 +276,26 @@ export class Outbox {
     return out;
   }
 
-  /** The server accepted the first `n` waiting records. */
+  /**
+   * The post that is to carry the first `n` waiting records (the batch just given by `batch`): returns its stream and its number, ack + 1.
+   * The count is on the disk when this returns, so a post that reaches the server and whose answer is never marked is sent again as it was.
+   * A record from the merged version, with no stream, is given one here, before anything is sent. When a count is already there (the post is
+   * being tried again) nothing is written.
+   */
+  prepare(n: number): { stream: string; number: number } {
+    const stream = this.state.stream ?? randomBytes(16).toString('hex');
+    if (this.state.stream === undefined || this.state.covers === 0) {
+      const next = { ...this.state, stream, covers: n };
+      this.files.writeData(SENT_NAME, sentJson(next));
+      this.savedGen = next.gen;
+      this.state = next;
+    }
+    return { stream, number: this.state.ack + 1 };
+  }
+
+  /** The server accepted the first `n` waiting records. When a count was on the disk, the number moves on and the count is cleared, in this one write. */
   markSent(n: number): void {
-    const next = { ...this.state, cursor: this.state.cursor + n, sent: this.state.sent + n };
+    const next = { ...this.state, cursor: this.state.cursor + n, sent: this.state.sent + n, ack: this.state.ack + (this.state.covers > 0 ? 1 : 0), covers: 0 };
     this.files.writeData(SENT_NAME, sentJson(next));
     this.savedGen = next.gen;
     this.state = next;
@@ -262,7 +306,7 @@ export class Outbox {
   markRefused(n: number, status: number, at: number): void {
     const batch = this.waiting.slice(0, n);
     this.files.appendData(REFUSED_NAME, JSON.stringify({ at, status, records: batch }) + '\n');
-    const next = { ...this.state, cursor: this.state.cursor + n, refused: this.state.refused + n };
+    const next = { ...this.state, cursor: this.state.cursor + n, refused: this.state.refused + n, covers: 0 };
     this.files.writeData(SENT_NAME, sentJson(next));
     this.savedGen = next.gen;
     this.state = next;
@@ -306,7 +350,7 @@ export class Outbox {
     // The outbox is replaced: what this object holds follows it, so that a failed write of `sent.json` below cannot leave the two out of step in memory.
     this.seen = latest;
     this.bytes = Buffer.byteLength(text);
-    this.state = { cursor: lines.length, sent: this.state.sent, refused: this.state.refused, gen };
+    this.state = { cursor: lines.length, sent: this.state.sent, refused: this.state.refused, gen, stream: this.state.stream, ack: this.state.ack, covers: 0 };
     this.files.writeData(SENT_NAME, sentJson(this.state));
     this.savedGen = gen;
   }
