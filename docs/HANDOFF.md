@@ -78,8 +78,10 @@ Sign a demo user in against Firebase's REST endpoint with `VITE_FIREBASE_API_KEY
 API with `Authorization: Bearer <idToken>`:
 
 ```bash
-curl -s -X POST "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=$VITE_FIREBASE_API_KEY" -H 'Content-Type: application/json' -d '{"email":"demo.player1@rypgolf.com","password":"RypDemo!2026","returnSecureToken":true}'
+curl -s -X POST "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=$VITE_FIREBASE_API_KEY" -H 'Content-Type: application/json' -d '{"email":"demo.player1@rypgolf.com","password":"<DEMO_PASSWORD>","returnSecureToken":true}'
 ```
+
+`<DEMO_PASSWORD>` is not written in this repo: the owner gives it out. It is whatever `SEED_PASSWORD` held when the seed was last run.
 
 Demo users: `demo.player1@rypgolf.com`, `demo.player2@rypgolf.com` (player2 exists specifically
 to prove cross-user isolation). A **browser navigation cannot carry an `Authorization` header** —

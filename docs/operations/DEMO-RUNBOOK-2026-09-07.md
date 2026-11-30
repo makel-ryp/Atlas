@@ -48,10 +48,12 @@ the fix is `npm run seed`, not the URL.
 
 | Account | Password | Who |
 | --- | --- | --- |
-| `demo.player1@rypgolf.com` | `RypDemo!2026` | Avery Lane — 4.2 handicap, approved student |
-| `demo.player2@rypgolf.com` | `RypDemo!2026` | Jordan Reyes — 17.8, **pending** approval |
-| `demo.coach@rypgolf.com` | `RypDemo!2026` | Sam Ellis, coach |
-| `demo.admin@rypgolf.com` | `RypDemo!2026` | Ops, admin |
+| `demo.player1@rypgolf.com` | `<DEMO_PASSWORD>` | Avery Lane — 4.2 handicap, approved student |
+| `demo.player2@rypgolf.com` | `<DEMO_PASSWORD>` | Jordan Reyes — 17.8, **pending** approval |
+| `demo.coach@rypgolf.com` | `<DEMO_PASSWORD>` | Sam Ellis, coach |
+| `demo.admin@rypgolf.com` | `<DEMO_PASSWORD>` | Ops, admin |
+
+`<DEMO_PASSWORD>` is not written in this repo: the owner gives it out. It is whatever `SEED_PASSWORD` held when the seed was last run.
 
 ⚠️ **Do not run `npm run seed` mid-demo.** It resets the pending coach edge, which step 4 needs, and
 it reopens every intake.
