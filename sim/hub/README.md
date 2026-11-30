@@ -33,6 +33,14 @@ database package is not even read), and the hub above runs exactly as before. Th
   A `200` to a post is sent only after its transaction is committed; if a commit fails, or its outcome is
   not known, or the connection that writes is lost, the server answers `503` and ends, and the platform
   starts it again and it reads the truth back.
+- **What grows, and what is limited.** Every post is kept for ever: the table of posts and the server's memory
+  (one book per bay, read back in full at every start) grow with every post, and nothing trims them yet. A post
+  may hold at most 16 MiB (the hub of one PC keeps its 32 MB): the bay program sends at most 200 records in one
+  post and the largest record in the recording is 62,082 bytes, so its worst post is about 12.4 MB. What is stored
+  is the records of the post and nothing beside them. `/healthz` is answered from what the server last saw of its
+  database (looked at every 3 seconds), never with a query per request; at most 4 key checks run at once, and
+  above that the answer is `503 busy`; the server's own timeouts are 10 s for headers, 60 s for a whole request
+  and 5 s for an idle connection.
 - **Port.** It listens on `PORT` (default 8080) on all IPv4 interfaces (`0.0.0.0`). It does not listen on
   IPv6. If a platform's private network reaches services over IPv6 only, that needs a change here.
 - **Console.** Methods, fixed address words, status codes, bay names and counts. Never a key, a

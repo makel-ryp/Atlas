@@ -11,11 +11,23 @@ function portFrom(raw: string | undefined, name: string, fallback: number): numb
   return port;
 }
 
-if (process.env.SIM_HUB_DATABASE_URL) {
+const databaseUrl = process.env.SIM_HUB_DATABASE_URL;
+// A hosted start whose one variable is missing or empty (a reference that resolved to nothing) must not fall through to
+// the hub of one PC: it would start, listen where nothing can reach it, and the deploy log would send a reader nowhere.
+if (databaseUrl !== undefined && databaseUrl.trim() === '') {
+  console.error('SIM_HUB_DATABASE_URL is set but empty: set it to the database address, or remove it to start the hub of this PC');
+  process.exit(1);
+}
+if (databaseUrl === undefined && process.env.PORT) {
+  console.error('PORT is set but SIM_HUB_DATABASE_URL is not: a hosted start needs the database address (see sim/hub/RAILWAY.md); the hub of one PC does not use PORT');
+  process.exit(1);
+}
+
+if (databaseUrl !== undefined) {
   // The hosted server: a database, a key per bay, open to the internet. The database modules load only here.
   const { createHosted } = await import('./hosted.js');
   const port = portFrom(process.env.PORT || process.env.SIM_HUB_PORT, 'PORT', 8080);
-  const hosted = createHosted({ databaseUrl: process.env.SIM_HUB_DATABASE_URL, port });
+  const hosted = createHosted({ databaseUrl, port });
   try {
     const a = await hosted.listen();
     console.log(`sim hub (hosted) listening on port ${a.port}`);

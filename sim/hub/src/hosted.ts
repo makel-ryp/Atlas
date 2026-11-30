@@ -13,10 +13,21 @@ import type { AddressInfo } from 'node:net';
 import { createHash } from 'node:crypto';
 import pg from 'pg';
 import { RoundBook, UnknownLayoutError, validateRecord, MAX_RECORDS, type IngestCounts, type ShotRecord } from '../../core/src/index.js';
-import { MAX_ACTIVE_POSTS, MAX_BODY_BYTES } from './server.js';
+import { MAX_ACTIVE_POSTS } from './server.js';
 import { BAY_RE, ensureSchema, fingerprintOf, WRITER_LOCK_KEY } from './hosted-db.js';
 
 export type HostedState = 'waiting' | 'loading' | 'ready' | 'ending';
+
+/**
+ * The most a post may hold on the hosted server, 16 MiB. The sum: the bay program sends at most 200 records in one post
+ * (BATCH_RECORDS in collector.ts), and the largest record GSPro wrote in the recording is 62,082 bytes, so the worst post
+ * it can really send is 200 x 62,083 + 14 = 12,416,614 bytes; 16 MiB (16,777,216) leaves about 35 percent over that.
+ * The library caps a record's number of values, not its bytes, so the bay program's own batch is the real bound; a post
+ * over this is refused 413, and the bay program does not send it again. The hub of one PC keeps its own 32 MB.
+ */
+export const HOSTED_MAX_BODY_BYTES = 16 * 1024 * 1024;
+/** Key lookups that may be in flight at once; the pool holds one connection more (for the health look), so no lookup waits in a queue. */
+export const MAX_KEY_LOOKUPS = 4;
 
 export interface HostedOptions {
   /** The database address. Never printed. */
@@ -25,8 +36,16 @@ export interface HostedOptions {
   port?: number;
   /** Default 0.0.0.0. Tests use 127.0.0.1. */
   host?: string;
-  /** Default 32 MB. */
+  /** Default 16 MiB (HOSTED_MAX_BODY_BYTES). */
   maxBodyBytes?: number;
+  /** Key lookups in flight at once; above it the answer is 503 busy and nothing is queued. Default 4. */
+  maxKeyLookups?: number;
+  /** How often /healthz's picture of the database is refreshed. Default 3000 ms. */
+  healthEveryMs?: number;
+  /** The server's own timeouts, so that none is Node's default. Defaults: headers 10 s, request 60 s, keep-alive 5 s. */
+  headersTimeoutMs?: number;
+  requestTimeoutMs?: number;
+  keepAliveTimeoutMs?: number;
   /** Default 30 seconds. */
   bodyTimeoutMs?: number;
   /** How often a server without the writer lock tries again. Default 2000 ms. */
@@ -40,6 +59,10 @@ export interface HostedOptions {
   hooks?: {
     /** Replaces the COMMIT of a post. A test makes it fail, or fail after the commit has been made. */
     commit?: (client: pg.Client) => Promise<void>;
+    /** Replaces the look at the database that /healthz is answered from. A test counts it or makes it fail. */
+    health?: () => Promise<void>;
+    /** Runs inside every key lookup, before its query. A test holds lookups here to fill the cap. */
+    keyLookup?: () => Promise<void>;
   };
 }
 
@@ -50,6 +73,8 @@ export interface Hosted {
   state(): HostedState;
   /** Resolves when the server holds the writer lock and has read its posts back. Rejects if it is closed or ends first. */
   whenReady(): Promise<void>;
+  /** The numbers this server runs with, for the report and the tests. */
+  limits(): { maxBodyBytes: number; maxKeyLookups: number; healthEveryMs: number; headersTimeoutMs: number; requestTimeoutMs: number; keepAliveTimeoutMs: number };
 }
 
 class BodyTooLarge extends Error {}
@@ -76,6 +101,11 @@ const TOKEN_RE = /^Bearer +([A-Za-z0-9_-]{16,128})$/i;
 const ROUTE_RE = /^\/v1\/bays\/([^/]+)\/(shots|rounds)$/;
 const PAGE = 200;
 
+/** The four counts in one fixed order, so an answer is the same bytes whether it came from memory or from the database. */
+function inOrder(c: IngestCounts): IngestCounts {
+  return { added: c.added, revised: c.revised, unchanged: c.unchanged, conflicts: c.conflicts };
+}
+
 function hashRecords(records: unknown): string {
   return createHash('sha256').update(JSON.stringify(records)).digest('hex');
 }
@@ -100,7 +130,12 @@ export function createHosted(options: HostedOptions): Hosted {
   const log = options.log ?? ((l: string) => console.log(l));
   const warn = options.warn ?? ((l: string) => console.warn(l));
   const exit = options.exit ?? ((code: number) => process.exit(code));
-  const limit = options.maxBodyBytes ?? MAX_BODY_BYTES;
+  const limit = options.maxBodyBytes ?? HOSTED_MAX_BODY_BYTES;
+  const maxLookups = options.maxKeyLookups ?? MAX_KEY_LOOKUPS;
+  const healthMs = options.healthEveryMs ?? 3000;
+  const headersTimeoutMs = options.headersTimeoutMs ?? 10_000;
+  const requestTimeoutMs = options.requestTimeoutMs ?? 60_000;
+  const keepAliveTimeoutMs = options.keepAliveTimeoutMs ?? 5000;
   const bodyTimeoutMs = options.bodyTimeoutMs ?? 30_000;
   const retryMs = options.lockRetryMs ?? 2000;
   const wantedPort = options.port ?? 8080;
@@ -116,10 +151,29 @@ export function createHosted(options: HostedOptions): Hosted {
   let retryTimer: NodeJS.Timeout | undefined;
   let exitTimer: NodeJS.Timeout | undefined;
   let activePosts = 0;
+  let lookups = 0;
+  // What /healthz answers from: whether the last look at the database worked. A timer refreshes it; no request makes a query.
+  let dbOk = false;
+  let looking = false;
+  let healthTimer: NodeJS.Timeout | undefined;
   const bays = new Map<string, Bay>();
   const waiters: Array<{ ok: () => void; fail: (e: Error) => void }> = [];
   // everything that changes the state runs one at a time, in the order the bodies finish arriving
   let chain: Promise<unknown> = Promise.resolve();
+
+  async function lookAtDatabase(): Promise<void> {
+    if (looking || closing || pool === undefined) return;
+    looking = true;
+    try {
+      if (options.hooks?.health) await options.hooks.health();
+      else await pool.query('select 1');
+      dbOk = true;
+    } catch {
+      dbOk = false;
+    } finally {
+      looking = false;
+    }
+  }
 
   function setState(s: HostedState): void {
     state = s;
@@ -236,7 +290,7 @@ export function createHosted(options: HostedOptions): Hosted {
       b.stream = row.stream;
       b.last = row.last_post;
       b.lastHash = row.last_hash;
-      b.lastCounts = row.last_counts;
+      b.lastCounts = inOrder(row.last_counts);
       b.seen.add(row.stream);
     }
     for (const b of bays.values()) b.view = viewOf(b.book);
@@ -342,7 +396,7 @@ export function createHosted(options: HostedOptions): Hosted {
     const bay = bayOf(bayName);
     let counts: IngestCounts;
     try {
-      counts = bay.book.ingest(records as ShotRecord[]);
+      counts = inOrder(bay.book.ingest(records as ShotRecord[]));
     } catch (e) {
       if (e instanceof UnknownLayoutError) return { status: 400, body: { error: 'unknown_layout' } };
       throw e;
@@ -368,12 +422,19 @@ export function createHosted(options: HostedOptions): Hosted {
   async function keyBay(req: IncomingMessage): Promise<{ bay: string } | { status: 401 | 503 }> {
     const m = TOKEN_RE.exec(req.headers.authorization ?? '');
     if (m === null) return { status: 401 };
+    // Above the cap the answer is 503 busy at once: nothing waits for a connection, so a flood of key-shaped requests
+    // cannot hold up the bays' own lookups for more than the lookups that are already running.
+    if (lookups >= maxLookups) return { status: 503 };
+    lookups++;
     try {
+      if (options.hooks?.keyLookup) await options.hooks.keyLookup();
       const r = await (pool as pg.Pool).query('select bay from sim_keys where fingerprint = $1 and withdrawn is null limit 1', [fingerprintOf(m[1] as string)]);
       if (r.rows.length === 0) return { status: 401 };
       return { bay: (r.rows[0] as { bay: string }).bay };
     } catch {
       return { status: 503 };
+    } finally {
+      lookups--;
     }
   }
 
@@ -435,11 +496,10 @@ export function createHosted(options: HostedOptions): Hosted {
           refuseAndDrain(req, res, 405, { error: 'method_not_allowed' }, { Allow: 'GET' });
           return;
         }
-        try {
-          await (pool as pg.Pool).query('select 1');
+        if (dbOk) {
           status = 200;
           send(res, 200, { ok: true });
-        } catch {
+        } else {
           status = 503;
           send(res, 503, { error: 'database_unreachable' });
         }
@@ -530,9 +590,14 @@ export function createHosted(options: HostedOptions): Hosted {
     async listen() {
       if (server) throw new Error('already listening');
       closing = false;
-      pool = new pg.Pool({ connectionString: options.databaseUrl, max: 4, connectionTimeoutMillis: 5000, idleTimeoutMillis: 30_000 });
+      pool = new pg.Pool({ connectionString: options.databaseUrl, max: maxLookups + 1, connectionTimeoutMillis: 5000, idleTimeoutMillis: 30_000 });
       pool.on('error', () => undefined);
-      const s = createServer((req, res) => void handle(req, res));
+      // Every timeout is set here, none is left to Node's default. connectionsCheckingInterval is how often Node looks for
+      // connections past their header and request timeouts: its default (30 s) would stretch a 10 s timeout to 40 s.
+      const s = createServer(
+        { headersTimeout: headersTimeoutMs, requestTimeout: requestTimeoutMs, keepAliveTimeout: keepAliveTimeoutMs, connectionsCheckingInterval: 1000 },
+        (req, res) => void handle(req, res),
+      );
       await new Promise<void>((resolve, reject) => {
         s.once('error', reject);
         s.listen(wantedPort, wantedHost, () => {
@@ -544,12 +609,17 @@ export function createHosted(options: HostedOptions): Hosted {
       const a = s.address() as AddressInfo;
       bound = { host: a.address, port: a.port };
       log('hosted: listening, waiting for the writer lock');
+      dbOk = false;
+      void lookAtDatabase();
+      healthTimer = setInterval(() => void lookAtDatabase(), healthMs);
+      healthTimer.unref();
       void attempt();
       return bound;
     },
     async close() {
       closing = true;
       if (retryTimer) clearTimeout(retryTimer);
+      if (healthTimer) clearInterval(healthTimer);
       if (exitTimer) clearTimeout(exitTimer);
       const s = server;
       server = undefined;
@@ -575,6 +645,7 @@ export function createHosted(options: HostedOptions): Hosted {
       setState('ending');
     },
     address: () => bound,
+    limits: () => ({ maxBodyBytes: limit, maxKeyLookups: maxLookups, healthEveryMs: healthMs, headersTimeoutMs, requestTimeoutMs, keepAliveTimeoutMs }),
     state: () => state,
     whenReady() {
       if (state === 'ready') return Promise.resolve();
