@@ -1,0 +1,23 @@
+{
+  "name": "atlas-sim",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "start": "tsx hub/src/main.ts",
+    "test": "node db-test/run.mjs check && tsc -p tsconfig.json && tsx --test \"core/test/*.test.ts\" \"hub/test/*.test.ts\" \"collector/test/*.test.ts\" && node db-test/run.mjs",
+    "keys": "tsx hub/src/keys.ts"
+  },
+  "dependencies": {
+    "pg": "8.23.0",
+    "tsx": "4.23.12"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.1",
+    "@types/pg": "8.23.1",
+    "typescript": "5.6.3"
+  }
+}
