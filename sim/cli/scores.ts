@@ -68,9 +68,9 @@ function asRounds(body: unknown): { rounds: RoundScore[]; rangeShots: number; is
 }
 
 /** Reads an answer, at most MAX_ANSWER_BYTES_SCORES of it. Over that, nothing is kept and the rest is not read. */
-async function readLimited(res: Response): Promise<{ text: string; tooBig: boolean }> {
+async function readLimited(res: Response, max: number): Promise<{ text: string; tooBig: boolean }> {
   const declared = res.headers.get('content-length');
-  if (declared !== null && /^\d+$/.test(declared) && Number(declared) > MAX_ANSWER_BYTES_SCORES) {
+  if (declared !== null && /^\d+$/.test(declared) && Number(declared) > max) {
     void res.body?.cancel().catch(() => undefined);
     return { text: '', tooBig: true };
   }
@@ -82,7 +82,7 @@ async function readLimited(res: Response): Promise<{ text: string; tooBig: boole
     const { done, value } = await reader.read();
     if (done) break;
     total += value.length;
-    if (total > MAX_ANSWER_BYTES_SCORES) {
+    if (total > max) {
       void reader.cancel().catch(() => undefined);
       return { text: '', tooBig: true };
     }
@@ -105,7 +105,7 @@ function lineFor(status: number): string {
  * Asks for the rounds and returns what to print. Prints and writes nothing itself. `env` is the whole environment it may read; `args` are the
  * command's arguments, which it refuses (it never reads a setting from them).
  */
-export async function runScores(env: Env, args: readonly string[], options: { timeoutMs?: number } = {}): Promise<ScoresResult> {
+export async function runScores(env: Env, args: readonly string[], options: { timeoutMs?: number; maxAnswerBytes?: number } = {}): Promise<ScoresResult> {
   const fail = (line: string, exitCode = 1): ScoresResult => ({ stdout: '', stderr: line, exitCode });
   if (args.length > 0) return fail(ARGUMENTS_LINE, 2);
   let url: string;
@@ -133,7 +133,7 @@ export async function runScores(env: Env, args: readonly string[], options: { ti
     });
     status = res.status;
     if (status === 200) {
-      const read = await readLimited(res);
+      const read = await readLimited(res, options.maxAnswerBytes ?? MAX_ANSWER_BYTES_SCORES);
       text = read.text;
       tooBig = read.tooBig;
     } else {
@@ -147,7 +147,7 @@ export async function runScores(env: Env, args: readonly string[], options: { ti
     return fail('no answer from the server: no connection, or no answer in time. Check SIM_HUB_URL and that the server is running.');
   }
   if (status !== 200) return fail(lineFor(status));
-  if (tooBig) return fail(`200 the answer is larger than the ${MAX_ANSWER_BYTES_SCORES} bytes this command reads, so nothing was printed.`);
+  if (tooBig) return fail(`200 the answer is larger than the ${options.maxAnswerBytes ?? MAX_ANSWER_BYTES_SCORES} bytes this command reads, so nothing was printed.`);
   let data: ReturnType<typeof asRounds>;
   try {
     data = asRounds(JSON.parse(text));

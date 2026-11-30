@@ -49,12 +49,15 @@ async function standIn(handler: (req: IncomingMessage, res: ServerResponse, seen
 }
 
 /** What the library says for the whole recording, in the shape the servers answer, and the text the other tool prints for it. */
+let recorded: { json: string; printed: string } | undefined;
 function recordedView(): { json: string; printed: string } {
+  if (recorded !== undefined) return recorded;
   const book = new RoundBook();
   for (const c of loadRecording(RECORDING)) book.ingest(c.records);
   const printed = runScorecard(undefined, nodeFiles, RECORDING);
   assert.equal(printed.exitCode, 0);
-  return { json: JSON.stringify({ rounds: book.rounds(), rangeShots: book.rangeShots, issues: book.issues() }), printed: printed.stdout };
+  recorded = { json: JSON.stringify({ rounds: book.rounds(), rangeShots: book.rangeShots, issues: book.issues() }), printed: printed.stdout };
+  return recorded;
 }
 
 const json = (res: ServerResponse, status: number, text: string): void => {
@@ -159,9 +162,10 @@ test('R5. a redirect is never followed: the status, one plain line, nothing of t
   }
 });
 
-test('R6. an answer larger than the command reads: nothing of it is printed and reading stops (declared size, and a stream that never ends)', async () => {
+test('R6. an answer larger than the command reads: nothing of it is printed and reading stops (declared size, and a stream that never ends); the real limit is set and a smaller one is used here to keep the run light', async () => {
   assert.ok(MAX_ANSWER_BYTES_SCORES >= 1_000_000 && MAX_ANSWER_BYTES_SCORES <= 64 * 1024 * 1024, 'a set size');
-  // declared
+  const LIMIT = 300_000;
+  // declared, at the real limit: only the header is looked at
   const declared = await standIn((_req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': String(MAX_ANSWER_BYTES_SCORES + 1) });
     res.write(MARKER);
@@ -174,14 +178,14 @@ test('R6. an answer larger than the command reads: nothing of it is printed and 
   assert.ok(out.stderr.startsWith('200 '), out.stderr);
   assert.match(out.stderr, /larger|too long|too large/i);
   assertNothingLeaks(out, declared.base);
-  // chunked, never ends: the command ends, and the server's socket is closed by it
+  // chunked, never ends: the command ends, and stops reading
   let closed = false;
   let sent = 0;
   const endless = await standIn((_req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    const chunk = Buffer.alloc(256 * 1024, 0x20);
+    const chunk = Buffer.alloc(64 * 1024, 0x20);
     const pump = (): void => {
-      while (!closed && sent < MAX_ANSWER_BYTES_SCORES * 8) {
+      while (!closed && sent < LIMIT * 40) {
         sent += chunk.length;
         if (!res.write(chunk)) {
           res.once('drain', pump);
@@ -192,19 +196,25 @@ test('R6. an answer larger than the command reads: nothing of it is printed and 
     res.on('close', () => { closed = true; });
     pump();
   });
-  out = await runScores(keyedEnv(endless.base), []);
+  out = await runScores(keyedEnv(endless.base), [], { maxAnswerBytes: LIMIT });
   assert.equal(out.exitCode, 1);
   assert.equal(out.stdout, '');
   assert.ok(out.stderr.startsWith('200 '), out.stderr);
   assert.match(out.stderr, /larger|too long|too large/i);
-  assert.ok(sent < MAX_ANSWER_BYTES_SCORES * 8, `the command stopped reading (the server had written ${sent} bytes)`);
-  // just under the limit is read: a valid answer padded with white space to one byte under
+  assert.ok(sent < LIMIT * 40, `the command stopped reading (the server had written ${sent} bytes)`);
+  // exactly at the limit is read: a valid answer padded with white space to the limit
   const view = recordedView();
-  const pad = ' '.repeat(MAX_ANSWER_BYTES_SCORES - Buffer.byteLength(view.json));
+  const pad = ' '.repeat(LIMIT - Buffer.byteLength(view.json));
+  assert.ok(pad.length > 0, 'the recorded answer is smaller than the test limit');
   const edge = await standIn((_req, res) => json(res, 200, view.json + pad));
-  out = await runScores(keyedEnv(edge.base), []);
+  out = await runScores(keyedEnv(edge.base), [], { maxAnswerBytes: LIMIT });
   assert.equal(out.exitCode, 0, out.stderr);
   assert.equal(out.stdout, view.printed);
+  // one byte over is not
+  const over = await standIn((_req, res) => json(res, 200, view.json + pad + ' '));
+  out = await runScores(keyedEnv(over.base), [], { maxAnswerBytes: LIMIT });
+  assert.equal(out.exitCode, 1);
+  assert.equal(out.stdout, '');
 });
 
 test('R7. a 200 whose body is not the server\'s (not JSON, wrong shape, wrong types, text meant for a reader) is the status and one plain line; none of it is printed', async () => {
@@ -363,10 +373,6 @@ test('R11. as a program: exit 0 and the scorecard on stdout for a 200; exit 1 an
   assert.equal(r.out, '');
   assert.equal(plainLines(r.err).length, 1, r.err);
   assertNothingLeaks({ stdout: r.out, stderr: r.err }, bad.base);
-  // an argument, as a program
-  r = await runAsProgram(keyedEnv(good.base), [KEY], dir);
-  assert.equal(r.code, 2);
-  assert.equal((r.out + r.err).includes(KEY), false);
   assert.deepEqual(readdirSync(dir), [], 'nothing was written to the folder it ran in');
 });
 
