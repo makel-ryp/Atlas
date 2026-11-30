@@ -39,8 +39,7 @@ import {
   golfHandicapHistory,
   atlasIntakeSubmissions,
 } from '@ryp/eco/schema'
-
-const SEED_PASSWORD = process.env.SEED_PASSWORD ?? 'RypDemo!2026'
+import { seedPassword } from './seedPassword'
 
 interface SeedPerson {
   email: string
@@ -143,20 +142,34 @@ function requireEnv(name: string): string {
 
 // Reuse an existing auth user rather than failing on email-already-exists, so the script can be
 // re-run. The password is reset on every run so a forgotten demo password is never a blocker.
-async function upsertFirebaseUser(email: string, displayName: string): Promise<string> {
+async function upsertFirebaseUser(
+  email: string,
+  displayName: string,
+  password: string,
+): Promise<string> {
   const auth = firebaseAuth()
   try {
     const existing = await auth.getUserByEmail(email)
-    await auth.updateUser(existing.uid, { password: SEED_PASSWORD, displayName })
+    await auth.updateUser(existing.uid, { password, displayName })
     return existing.uid
   } catch (err) {
     if ((err as { code?: string }).code !== 'auth/user-not-found') throw err
-    const created = await auth.createUser({ email, password: SEED_PASSWORD, displayName })
+    const created = await auth.createUser({ email, password, displayName })
     return created.uid
   }
 }
 
 async function main() {
+  // First thing, before any connection is opened: the password comes from SEED_PASSWORD only, and
+  // the seed stops here with a plain message when it is not set.
+  let password: string
+  try {
+    password = seedPassword(process.env)
+  } catch (err) {
+    console.error((err as Error).message)
+    process.exit(1)
+  }
+
   const appPool = new pg.Pool({ connectionString: requireEnv('DATABASE_URL') })
   const billingPool = new pg.Pool({ connectionString: requireEnv('BILLING_DATABASE_URL') })
 
@@ -164,7 +177,7 @@ async function main() {
     const seeded: { person: SeedPerson; userId: string; firebaseUid: string }[] = []
 
     for (const person of PEOPLE) {
-      const firebaseUid = await upsertFirebaseUser(person.email, person.displayName)
+      const firebaseUid = await upsertFirebaseUser(person.email, person.displayName, password)
 
       // Mirrors eco's attachUser cold start: app.firebase_uid set, no user id yet, so the insert
       // is authorised by `users_insert`'s firebase_uid = app_private.firebase_uid() branch.
@@ -415,7 +428,7 @@ async function main() {
       }
     }
 
-    console.log(`\nPassword for every seeded account: ${SEED_PASSWORD}`)
+    console.log('\nEvery seeded account has the password set in SEED_PASSWORD.')
   } finally {
     await appPool.end()
     await billingPool.end()
