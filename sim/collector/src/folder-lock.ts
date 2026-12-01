@@ -44,19 +44,21 @@ function readText(path: string): string | undefined {
 }
 
 /**
- * A starter makes the takeover file and then writes it, so a file that looks empty may be one being written: it is looked at 21 times, 100 ms apart (2 seconds
+ * A starter makes the takeover file (or a new lock) and then writes it, so a file that looks empty may be one being written: it is looked at 21 times, 100 ms apart (2 seconds
  * in all), before it is judged abandoned. Why 2 seconds: the write follows the create at once, but on a slow disk, a network folder or one a virus scanner is
  * reading it can take a few hundred milliseconds (a delay of 300 ms was seen to be longer than the 150 ms this used to wait); a copy that really was killed at that
  * moment leaves the file empty for good, and costs the person who meets it 2 seconds before the plain message.
  */
 const TAKEOVER_LOOKS = 21;
 const TAKEOVER_WAIT_MS = 100;
-/** The most times a start goes round: a lock that was just let go, another starter replacing a lock, or a file another starter holds open (see OtherStarterAtWork). */
+/** The most times a start goes round: a lock that was just let go, another starter replacing a lock, or a file another starter holds or is removing (see OtherStarterAtWork). */
 const MOST_ATTEMPTS = 8;
-/** The wait before another try when a file was held open by another starter. */
+/** The wait before another try when a file was held or being removed by another starter. */
 const BUSY_WAIT_MS = 25;
+/** How many times a removal of this copy's own file (its lock, its takeover file) is tried when another starter holds the file at that moment. */
+const DROP_TRIES = 5;
 
-/** Waits by looking at the clock: this runs only when a takeover file looks empty, a few times at most, and not once on a normal start. */
+/** Waits by looking at the clock: this runs only when a file of the lock looks empty or another starter is at work on one, a few times at most, and not once on a normal start. */
 function pause(ms: number): void {
   const end = Date.now() + ms;
   while (Date.now() < end) {
@@ -64,19 +66,26 @@ function pause(ms: number): void {
   }
 }
 
-/** Windows refuses a read or a rename with EPERM or EBUSY while another process has the file open in a way that does not allow it: another starter is at work, not a fault of the folder. */
+/**
+ * THE RULE for every call on the lock file and the takeover file (read, exclusive create, rename, remove): EPERM or EBUSY is another
+ * starter at work, not a fault of the folder. On Windows a call answers so while another process holds the file open in a way that
+ * does not allow it (a read, a rename), and also while another process is in the middle of removing that very name (an exclusive
+ * create of a name being deleted answers EPERM). Such a call is looked at again after a short pause, within the tries of the start;
+ * when they run out the start is told to try again in a moment. Whether the folder itself can be written is then asked once, with a
+ * file of a name no other starter uses (see canWriteIn): only a folder that cannot be written is told to check SIM_COLLECTOR_DATA.
+ */
 function isBusy(e: unknown): boolean {
   const c = codeOf(e);
   return c === 'EPERM' || c === 'EBUSY';
 }
 
-/** Thrown by the reads and the rename inside the replacing of a lock when the file is held by another starter at that moment: the start tries again, and after a few tries says to try again in a moment. */
+/** Thrown by a call on the lock file or the takeover file that EPERM or EBUSY refused (THE RULE above): the start tries again, and after a few tries says to try again in a moment. */
 class OtherStarterAtWork extends Error {}
 
-/** Reads a file of the data folder while a lock is being replaced: a read that EPERM or EBUSY refuses is another starter at work. */
-function readWhileOthersWork(path: string): string | undefined {
+/** Runs one call on the lock file or the takeover file; EPERM or EBUSY becomes OtherStarterAtWork, any other error is passed on. */
+function atWork<T>(call: () => T): T {
   try {
-    return readText(path);
+    return call();
   } catch (e) {
     if (isBusy(e)) throw new OtherStarterAtWork();
     throw e;
@@ -106,6 +115,25 @@ function lookAtTakeover(path: string): RegExpExecArray | 'gone' | 'busy' | 'uncl
   return lastWasBusy ? 'busy' : 'unclear';
 }
 
+/**
+ * What the lock holds: the text of a lock (its match), 'gone' when it is not there any more, or 'unclear' when it holds text that is
+ * not a lock's. A starter makes a new lock and writes it at once, so an empty lock may be one being written: like the takeover file it
+ * is looked at TAKEOVER_LOOKS times, TAKEOVER_WAIT_MS apart, before it is called 'unclear' (a copy killed between making and writing
+ * it leaves it empty for good). Text that is there and is not a lock's is 'unclear' at once: a starter writes its whole text in one
+ * write. A read that EPERM or EBUSY refuses is another starter at work (THE RULE); any other error is passed on.
+ */
+function lookAtLock(path: string): RegExpExecArray | 'gone' | 'unclear' {
+  for (let look = 0; look < TAKEOVER_LOOKS; look++) {
+    const text = atWork(() => readText(path));
+    if (text === undefined) return 'gone';
+    const m = CONTENT.exec(text);
+    if (m !== null) return m;
+    if (text !== '') return 'unclear';
+    if (look + 1 < TAKEOVER_LOOKS) pause(TAKEOVER_WAIT_MS);
+  }
+  return 'unclear';
+}
+
 function dropFile(path: string): void {
   try {
     unlinkSync(path);
@@ -114,17 +142,46 @@ function dropFile(path: string): void {
   }
 }
 
-/** Removes `path` when it still holds exactly `text` (this copy's own); a read that another starter holds off is tried again a few times. */
+/**
+ * Removes `path` when it still holds exactly `text` (this copy's own). A read or a removal that EPERM or EBUSY refuses (another starter
+ * holds the file at that moment) is tried again, DROP_TRIES times in all. A file still held after them, or one that cannot be removed
+ * for another reason, is left as it is: a lock then names this process, and once it has ended the next start replaces it with one
+ * line; a takeover file then names a process that has ended, and the next start that meets it is told to move it out.
+ */
 function dropIfMine(path: string, text: string): void {
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < DROP_TRIES; i++) {
     try {
-      if (readText(path) === text) dropFile(path);
+      if (readText(path) === text) unlinkSync(path);
       return;
     } catch (e) {
       if (!isBusy(e)) return;
       pause(BUSY_WAIT_MS);
     }
   }
+}
+
+/**
+ * Whether a new file can be made in the folder: one of a name only this start uses, made and removed at once. Asked only when the
+ * tries of a start have run out. Undefined when it can; otherwise the code of the error. Such a name cannot be held or being removed
+ * by another starter, so EPERM here is the folder itself (Windows answers EPERM for a folder this user may not write in).
+ */
+function canWriteIn(dir: string, token: string): string | undefined {
+  const probe = join(dir, `${FOLDER_LOCK_NAME}.probe-${token}`);
+  try {
+    closeSync(openSync(probe, 'wx'));
+  } catch (e) {
+    return codeOf(e);
+  }
+  for (let i = 0; i < DROP_TRIES; i++) {
+    try {
+      unlinkSync(probe);
+      return undefined;
+    } catch (e) {
+      if (!isBusy(e)) return undefined;
+      pause(BUSY_WAIT_MS);
+    }
+  }
+  return undefined;
 }
 
 /** Makes `path` with exactly `text`, and fails with EEXIST when the name is taken. */
@@ -170,26 +227,24 @@ function take(dir: string, say: (line: string) => void): FolderLock {
   const held: FolderLock = {
     release() {
       heldTokens.delete(token);
-      try {
-        if (readText(path) === mine) unlinkSync(path);
-      } catch {
-        // gone already, or not readable: nothing of another copy's is removed
-      }
+      // only while it still holds this copy's own text: nothing of another copy's is removed (THE RULE: a removal held off is tried again)
+      dropIfMine(path, mine);
     },
   };
   for (let attempt = 0; attempt < MOST_ATTEMPTS; attempt++) {
     try {
-      makeNew(path, mine);
-      heldTokens.add(token);
-      return held;
-    } catch (e) {
-      if (codeOf(e) !== 'EEXIST') throw e;
-    }
-    try {
-      const seen = readWhileOthersWork(path);
-      if (seen === undefined) continue; // let go of just now: start again
-      const m = CONTENT.exec(seen);
-      if (m === null) throw refuse('collector.lock is not a lock this program wrote. If no copy of the program is running, move that file out of the data folder and start again.');
+      try {
+        atWork(() => makeNew(path, mine));
+        heldTokens.add(token);
+        return held;
+      } catch (e) {
+        if (codeOf(e) !== 'EEXIST') throw e;
+      }
+      const looked = lookAtLock(path);
+      if (looked === 'gone') continue; // let go of just now: start again
+      if (looked === 'unclear') throw refuse('collector.lock is not a lock this program wrote. If no copy of the program is running, move that file out of the data folder and start again.');
+      const m = looked;
+      const seen = m[0];
       const holder = Number(m[1]);
       const leftover = holder === process.pid && !heldTokens.has(m[2] as string);
       if (!leftover && isAlive(holder)) {
@@ -200,7 +255,7 @@ function take(dir: string, say: (line: string) => void): FolderLock {
       // The holder is gone. Replace the lock, under the takeover file.
       const takeover = join(dir, TAKEOVER_NAME);
       try {
-        makeNew(takeover, mine);
+        atWork(() => makeNew(takeover, mine));
       } catch (e) {
         if (codeOf(e) !== 'EEXIST') throw e;
         const other = lookAtTakeover(takeover);
@@ -215,16 +270,16 @@ function take(dir: string, say: (line: string) => void): FolderLock {
       }
       let replaced = false;
       try {
-        if (readWhileOthersWork(path) === seen) {
+        if (atWork(() => readText(path)) === seen) {
           // renamed over the lock, so that there is no moment with no file
           const next = join(dir, `${FOLDER_LOCK_NAME}.new-${token}`);
+          // a name only this start uses: an error here is the folder's, not another starter's
           makeNew(next, mine);
           try {
-            renameSync(next, path);
+            // Windows refuses the rename while another starter has the lock open to read it (THE RULE)
+            atWork(() => renameSync(next, path));
           } catch (e) {
             dropFile(next);
-            // Windows refuses the rename while another starter has the lock open to read it
-            if (isBusy(e)) throw new OtherStarterAtWork();
             throw e;
           }
           replaced = true;
@@ -243,9 +298,12 @@ function take(dir: string, say: (line: string) => void): FolderLock {
       }
     } catch (e) {
       if (!(e instanceof OtherStarterAtWork)) throw e;
-      // another starter holds a file open at this moment (EPERM or EBUSY): wait a little, a little differently for each process, and look again
+      // another starter holds or is removing a file of the lock at this moment (EPERM or EBUSY): wait a little, a little differently for each process, and look again
       pause(BUSY_WAIT_MS + (process.pid % 7) * 7);
     }
   }
+  // The tries ran out. A folder that cannot be written answers EPERM too: only then is the folder to be checked.
+  const cannot = canWriteIn(dir, token);
+  if (cannot !== undefined) throw refuse(`The data folder cannot be locked (${cannot}); check the folder set by SIM_COLLECTOR_DATA.`);
   throw refuse('Another copy of this program is starting on this data folder (the SIM_COLLECTOR_DATA setting); try again in a moment.');
 }

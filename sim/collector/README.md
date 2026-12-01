@@ -217,16 +217,24 @@ a wait).
   file that is still empty is looked at for 2 seconds before it is called abandoned (a starter makes it
   and writes it at once, but on a slow disk, a network folder or one a scanner is reading that can take
   a few hundred milliseconds; a copy that was really killed at that moment leaves it empty for good, and
-  costs the person who meets it the 2 seconds).
+  costs the person who meets it the 2 seconds). An empty `collector.lock` is looked at the same way (a
+  starter makes a new lock and writes it at once): only after 2 seconds is the start refused with
+  `collector.lock is not a lock this program wrote`.
 - Two copies started together on a data folder whose lock is a leftover: exactly one takes the folder.
   The other is told one of two lines: `Another copy of this program (process <n>) holds this data
   folder, so this one did not start and changed nothing` ... (the other has finished replacing the
   lock) or `Another copy of this program is starting on this data folder ... try again in a moment`
-  (it is still at work). On Windows a read or a rename that the other starter holds off for a moment
-  fails with `EPERM` or `EBUSY`; the program takes that as the other starter at work, tries again a few
-  times, and only then says to try again in a moment. It never sends such a start to check the folder
-  set by `SIM_COLLECTOR_DATA`, which is right. A start that really cannot make or write its files gets
-  the line `The data folder cannot be locked (<code>); check the folder set by SIM_COLLECTOR_DATA.`
+  (it is still at work). The same two lines meet a start made while another copy is letting go of its
+  lock (stopped with Ctrl+C). On Windows any call on `collector.lock` or `collector.lock.takeover` (a
+  read, the exclusive create, the rename, the removal) can fail with `EPERM` or `EBUSY` for a moment
+  while the other starter holds that file or is removing it; the program takes that as the other
+  starter at work, looks again a few times, and only then says to try again in a moment. It never
+  sends such a start to check the folder set by `SIM_COLLECTOR_DATA`, which is right. Before it says
+  to try again, it makes and removes a file of a name only it uses in the data folder: only when that
+  fails too (the folder cannot be written; on Windows a folder this user may not write in answers
+  `EPERM`) is the line `The data folder cannot be locked (<code>); check the folder set by
+  SIM_COLLECTOR_DATA.` Any other error (not `EPERM`, `EBUSY` or `EEXIST`) in making the folder, in
+  making the lock or the takeover file, or in reading the lock gets that line at once.
 - The lock covers a data folder, not the GSPro file. Two copies each with **its own** data folder are
   not stopped by it, and each posts every shot. Against the hosted server the second stream's first
   post replaces the first's as the one the server knows, and the first copy is refused with a `409` at
