@@ -9,7 +9,7 @@
 // - One writer: the writer connection holds a database advisory lock for as long as the server runs. A
 //   second copy waits, answering 503 busy, and takes over when the first ends.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import type { AddressInfo, Socket } from 'node:net';
 import { createHash } from 'node:crypto';
 import pg from 'pg';
 import { RoundBook, UnknownLayoutError, validateRecord, MAX_RECORDS, type IngestCounts, type ShotRecord } from '../../core/src/index.js';
@@ -242,23 +242,45 @@ export function createHosted(options: HostedOptions): Hosted {
     // A request sent with `Connection: close` is closed by Node as soon as its answer is written, and body bytes still
     // arriving then reset the socket, so the client may read ECONNRESET instead of the answer. For a request whose body is
     // not yet read, the socket is therefore kept until the body has ended (then closed here) or the 2 s are over.
+    // The socket is the request's own (`req.socket`): by the time the body has ended the answer has finished and Node has
+    // let go of it, so `res.socket` is null then. One timer covers the whole drain and the close: when its 2 s are over the
+    // socket is destroyed, whatever state it is in, so a caller that stays silent cannot hold it.
+    const socket = req.socket;
     const closeAsked = /(^|,)\s*close\s*(,|$)/i.test(String(req.headers.connection ?? ''));
     const keepForDrain = closeAsked && extra.Connection === undefined && !req.complete;
     if (keepForDrain) res.shouldKeepAlive = true;
     send(res, status, body, extra);
     req.resume();
-    const timer = setTimeout(() => req.destroy(), 2000);
+    const timer = setTimeout(() => socket.destroy(), 2000);
     timer.unref();
-    const stop = (): void => clearTimeout(timer);
-    req.once('end', stop);
-    req.once('close', stop);
     if (keepForDrain) {
+      // the timer stays armed: a client that never ends its side is cut at the 2 s (destroying a socket that is already closed does nothing)
       const closeNow = (): void => {
-        const socket = res.socket;
-        if (socket !== null && !socket.destroyed) socket.end();
+        if (!socket.destroyed) socket.end();
       };
       req.once('end', () => (res.writableFinished ? closeNow() : res.once('finish', closeNow)));
+    } else {
+      // The body has ended, so the drain is over. A socket that stays open (keep-alive) is closed when it has been idle for the keep-alive
+      // time: Node arms that timer when the answer finishes, which is before this request's body has been read, and it does not hold.
+      req.once('end', () => {
+        clearTimeout(timer);
+        if (extra.Connection === undefined && !socket.destroyed) armIdle(socket);
+      });
     }
+  }
+
+  // The idle close of a socket after an early refusal; a new request on the socket cancels it.
+  const idleTimers = new WeakMap<Socket, NodeJS.Timeout>();
+  function armIdle(socket: Socket): void {
+    clearIdle(socket);
+    const t = setTimeout(() => socket.destroy(), keepAliveTimeoutMs);
+    t.unref();
+    idleTimers.set(socket, t);
+  }
+  function clearIdle(socket: Socket): void {
+    const t = idleTimers.get(socket);
+    if (t !== undefined) clearTimeout(t);
+    idleTimers.delete(socket);
   }
 
   function readBody(req: IncomingMessage): Promise<Buffer> {
@@ -549,6 +571,7 @@ export function createHosted(options: HostedOptions): Hosted {
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    clearIdle(req.socket); // a new request on a socket that an early refusal had left idle
     const method = req.method ?? '';
     const path = (req.url ?? '').split('?')[0] ?? '';
     // Only fixed words reach the console, never the raw path.
