@@ -150,8 +150,10 @@ function requireEnv(name: string): string {
 // re-run. Every run sets each account's password to the value in SEED_PASSWORD. Only the owner
 // changes that password: everyone else's SEED_PASSWORD must be the current owner-held value, and
 // their run must never change it. The owner changes it by the sign-in service's reset email, where
-// the account's address receives mail; otherwise by his own run of this seed, from a folder whose
-// seed has these checks, with the new value in the env file. Never delete and re-add a demo
+// the account's address receives mail; otherwise by setting only the password on each existing
+// account through the sign-in service's Admin SDK (found by its address, uid kept), with no Atlas
+// database write. Never by a run of this seed: it also rewrites the demo data and can stop part
+// way with only some passwords changed. Never delete and re-add a demo
 // account: it would get a new uid, so the next seed run would insert second rows and orphan the old.
 async function upsertFirebaseUser(
   email: string,
