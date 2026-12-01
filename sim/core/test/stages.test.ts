@@ -54,12 +54,14 @@ for (const [label, shell] of [['the platform shell (cmd on Windows)', undefined]
   });
 }
 
-test('S3. the real suite is this runner, with the database stage last, and the test script chains nothing with &&', async () => {
+test('S3. the real suite is this runner, with the database stage last, and the test script chains nothing with &&', () => {
   const pkg = JSON.parse(readFileSync(join(simRoot, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
   assert.equal(pkg.scripts.test, 'node run-tests.mjs');
   assert.equal(pkg.scripts.test!.includes('&&'), false);
-  const { realStages } = (await import(runnerUrl)) as { realStages(): Array<{ name: string; args: string[] }> };
-  const stages = realStages();
+  // read in a child process, so that no import of this file names its module by an expression
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', `import('${runnerUrl}').then((m) => console.log(JSON.stringify(m.realStages())))`], { encoding: 'utf8', timeout: 60_000 });
+  assert.equal(r.status, 0, String(r.stderr));
+  const stages = JSON.parse(String(r.stdout)) as Array<{ name: string; args: string[] }>;
   assert.ok(stages.length >= 4, `${stages.length} stages`);
   assert.equal(stages.at(-1)!.name, 'database');
   assert.ok(stages.some((s) => s.args.some((a) => a.includes('core/test/*.test.ts'))), 'the library stage is there');

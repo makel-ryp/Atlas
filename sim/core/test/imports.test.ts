@@ -1,4 +1,4 @@
-// Railway is given only the sim/ folder. Every .ts file under sim/ (tests included) must import
+// Railway is given only the sim/ folder. Every source file under sim/ (.ts, .mts, .cts, .mjs, .cjs, .js; tests included) must import
 // nothing that lives outside it, and no package that sim/package.json does not list.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -16,12 +16,16 @@ function packageName(spec: string): string {
   return spec.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0]!;
 }
 
-/** Every module name a source text imports, and how many name their module by an expression. */
-function specifiersOf(text: string): { names: string[]; opaque: number } {
-  const sf = ts.createSourceFile('x.ts', text, ts.ScriptTarget.ES2022, true);
+/** Every module name a source text imports, how many name their module by an expression, and how often createRequire is named. */
+function specifiersOf(text: string, fileName = 'x.ts'): { names: string[]; opaque: number; createRequire: number } {
+  const sf = ts.createSourceFile(fileName, text, ts.ScriptTarget.ES2022, true);
   const names: string[] = [];
   let opaque = 0;
+  let createRequire = 0;
   const visit = (n: ts.Node): void => {
+    // createRequire gives a require that is not spelled `require`, so the walk could not see what it loads
+    if (ts.isIdentifier(n) && n.text === 'createRequire') createRequire++;
+    else if (ts.isStringLiteral(n) && n.text === 'createRequire') createRequire++;
     if ((ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) && n.moduleSpecifier && ts.isStringLiteral(n.moduleSpecifier)) {
       names.push(n.moduleSpecifier.text);
     } else if (ts.isImportEqualsDeclaration(n) && ts.isExternalModuleReference(n.moduleReference)) {
@@ -41,13 +45,14 @@ function specifiersOf(text: string): { names: string[]; opaque: number } {
     ts.forEachChild(n, visit);
   };
   visit(sf);
-  return { names, opaque };
+  return { names, opaque, createRequire };
 }
 
 /** What is wrong with one file's imports; empty when it is fine. */
-function problemsIn(text: string, fileDir: string, root: string, listed: Set<string>): string[] {
+function problemsIn(text: string, fileDir: string, root: string, listed: Set<string>, runtime = false, fileName = 'x.ts'): string[] {
   const out: string[] = [];
-  const { names, opaque } = specifiersOf(text);
+  const { names, opaque, createRequire } = specifiersOf(text, fileName);
+  if (runtime && createRequire > 0) out.push('createRequire is not allowed in source that runs: it loads packages the walk cannot see');
   if (opaque > 0) out.push(`${opaque} import(s) name their module by an expression, which cannot be checked`);
   for (const spec of names) {
     if (spec.startsWith('.') || isAbsolute(spec)) {
@@ -64,12 +69,14 @@ function problemsIn(text: string, fileDir: string, root: string, listed: Set<str
   return out;
 }
 
+const SOURCE_EXT = ['.ts', '.mts', '.cts', '.mjs', '.cjs', '.js'];
+
 function tsFiles(dir: string, acc: string[] = []): string[] {
   for (const e of readdirSync(dir, { withFileTypes: true })) {
     if (e.name === 'node_modules') continue;
     const p = join(dir, e.name);
     if (e.isDirectory()) tsFiles(p, acc);
-    else if (e.name.endsWith('.ts')) acc.push(p);
+    else if (SOURCE_EXT.some((x) => e.name.endsWith(x))) acc.push(p);
   }
   return acc;
 }
@@ -103,7 +110,7 @@ function checkTree(root: string): string[] {
   for (const f of tsFiles(root)) {
     const rel = relative(root, f).split(sep).join('/');
     const own = f.startsWith(dbTestRoot + sep) ? listedInDbTest : isRuntime(rel) ? dependencies : listed;
-    for (const p of problemsIn(readFileSync(f, 'utf8'), dirname(f), root, own)) bad.push(`${rel}: ${p}`);
+    for (const p of problemsIn(readFileSync(f, 'utf8'), dirname(f), root, own, own === dependencies, f)) bad.push(`${rel}: ${p}`);
   }
   return bad;
 }
@@ -180,4 +187,75 @@ test('the guard bites: an escaping path, an unlisted package and a computed impo
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('A5a. the walk also reads .mts, .cts, .mjs, .cjs and .js: in the folders of source that runs a development package is refused in each, in tests it is allowed', () => {
+  const root = mkdtempSync(join(tmpdir(), 'sim-imports-'));
+  try {
+    const put = (rel: string, text: string): void => {
+      mkdirSync(dirname(join(root, rel)), { recursive: true });
+      writeFileSync(join(root, rel), text);
+    };
+    put('package.json', JSON.stringify({ dependencies: { pg: '1' }, devDependencies: { typescript: '1' } }));
+    for (const ext of ['.mts', '.cts', '.mjs', '.cjs', '.js']) {
+      const body = ext === '.cjs' || ext === '.js' ? `const t = require('typescript');\n` : `import ts from 'typescript';\n`;
+      const ok = ext === '.cjs' || ext === '.js' ? `const p = require('pg');\n` : `import pg from 'pg';\n`;
+      put(`hub/test/dev${ext}`, body); // tests may use development packages
+      put(`hub/src/fine${ext}`, ok);
+      assert.deepEqual(checkTree(root), [], ext);
+      for (const dir of RUNTIME_DIRS) {
+        put(`${dir}/dev${ext}`, body);
+        assert.deepEqual(checkTree(root), [`${dir}/dev${ext}: typescript is not listed in sim/package.json`], `${dir}/dev${ext}`);
+        rmSync(join(root, dir, `dev${ext}`));
+      }
+      rmSync(join(root, 'hub/test', `dev${ext}`));
+      rmSync(join(root, 'hub/src', `fine${ext}`));
+    }
+    assert.deepEqual(checkTree(root), []);
+    // a file that is not source is not read
+    put('hub/src/notes.md', `import ts from 'typescript';\n`);
+    assert.deepEqual(checkTree(root), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('A5b. createRequire is refused in the folders of source that runs, in every spelling, and allowed in tests', () => {
+  const root = mkdtempSync(join(tmpdir(), 'sim-imports-'));
+  try {
+    const put = (rel: string, text: string): void => {
+      mkdirSync(dirname(join(root, rel)), { recursive: true });
+      writeFileSync(join(root, rel), text);
+    };
+    put('package.json', JSON.stringify({ dependencies: { pg: '1' }, devDependencies: { typescript: '1' } }));
+    const spellings = [
+      `import { createRequire } from 'node:module';\nconst r = createRequire(import.meta.url);\nr('typescript');\n`,
+      `import { createRequire as cr0 } from 'node:module';\nconst r = cr0(import.meta.url);\nr('typescript');\n`,
+      `import * as m from 'node:module';\nconst r = m.createRequire(import.meta.url);\n`,
+      `import m from 'node:module';\nconst r = m['createRequire'](import.meta.url);\n`,
+    ];
+    for (const ext of ['.ts', '.mjs', '.mts']) {
+      spellings.forEach((text, i) => {
+        put('hub/test/uses' + ext, text); // tests may do it
+        assert.deepEqual(checkTree(root), [], `a test, spelling ${i}${ext}`);
+        rmSync(join(root, 'hub/test', 'uses' + ext));
+        for (const dir of RUNTIME_DIRS) {
+          put(`${dir}/uses${ext}`, text);
+          const bad = checkTree(root);
+          assert.equal(bad.length, 1, `${dir} spelling ${i}${ext}: ${JSON.stringify(bad)}`);
+          assert.ok(bad[0]!.startsWith(`${dir}/uses${ext}: createRequire is not allowed`), bad[0]);
+          rmSync(join(root, dir, `uses${ext}`));
+        }
+      });
+    }
+    assert.deepEqual(checkTree(root), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('A5c. the real walk collects the .mjs files of sim/ and finds no createRequire in the source that runs', () => {
+  const rels = tsFiles(simRoot).map((f) => relative(simRoot, f).split(sep).join('/'));
+  for (const known of ['run-tests.mjs', 'db-test/run.mjs', 'hub/test/lock-child.mjs']) assert.ok(rels.includes(known), `${known} is walked`);
+  for (const rel of rels.filter(isRuntime)) assert.equal(specifiersOf(readFileSync(join(simRoot, rel), 'utf8'), rel).createRequire, 0, rel);
 });
