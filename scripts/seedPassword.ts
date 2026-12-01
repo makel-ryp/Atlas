@@ -78,11 +78,13 @@ export function seedPassword(env: Record<string, string | undefined>): string {
   const meant = Number(asked)
   const arrived = Array.from(value).length
   if (arrived !== meant) {
+    // Says the two lengths differ and gives only the count the seed measured. The number written on
+    // the length line is never echoed: a password typed there by mistake would be shown.
     throw new Error(
-      `The password that arrived is ${arrived} characters long, but SEED_PASSWORD_LENGTH says ` +
-        `${meant}. SEED_PASSWORD_LENGTH is the number of characters of the password you meant, so ` +
-        'that a value the env file read differently from what you wrote is caught before any ' +
-        'account is changed. ' +
+      `The password that arrived is ${arrived} characters long, which is not the length ` +
+        'SEED_PASSWORD_LENGTH gives. That number is not shown here. SEED_PASSWORD_LENGTH is the ' +
+        'number of characters of the password you meant, so that a value the env file read ' +
+        'differently from what you wrote is caught before any account is changed. ' +
         USUAL_CAUSES +
         ' Nothing was changed.',
     )

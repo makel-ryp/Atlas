@@ -141,7 +141,7 @@ Luke's strategy doc names two that appear nowhere above: **Parallax** (CV swing 
 
 **A committed API key.** `apps/RYP-RED/openapi.yml:19` contains a literal GolfCourseAPI key — `security: - ApiKeyAuth: [<GOLFCOURSEAPI_KEY>]` — git-tracked since commit `5758dad`. The same service is otherwise supplied via `GOLFCOURSE_API_KEY`. **Rotate the key and scrub the file.** Flagged 2026-07-29; still there.
 
-`<GOLFCOURSEAPI_KEY>` stands for the real key, which is not written in this repo: it is kept in that service's own settings and the owner gives it out.
+`<GOLFCOURSEAPI_KEY>` stands for the real key, which is not written in this repo; it is still readable in that other repo's file named above until it is rotated and removed there, and the owner gives it out.
 
 **A false statement in a legal document.** `apps/RYP-RED/docs/legal/DATA_HANDLING_PROCEDURE.md` claims as its primary security control that "Neon Postgres enforces per-user row-level security." Untrue today, and it feeds the Privacy Policy. The new database makes it true — until then, the document overstates.
 

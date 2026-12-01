@@ -155,17 +155,17 @@ test('a length that is too small or too large is refused, a right one passes', (
   assert.equal(seedPassword({ SEED_PASSWORD: value, SEED_PASSWORD_LENGTH: '14' }), value)
   assert.equal(seedPassword({ SEED_PASSWORD: value, SEED_PASSWORD_LENGTH: '014' }), value)
   for (const length of ['0', '1', '13', '15', '140', '99999999999999999999']) {
-    assert.throws(() => seedPassword({ SEED_PASSWORD: value, SEED_PASSWORD_LENGTH: length }), /characters long, but SEED_PASSWORD_LENGTH says/, length)
+    assert.throws(() => seedPassword({ SEED_PASSWORD: value, SEED_PASSWORD_LENGTH: length }), /characters long, which is not the length SEED_PASSWORD_LENGTH gives/, length)
   }
 })
 
-test('a value cut short by the env file, with the meant length, is refused with both numbers and no character of the value', () => {
+test('a value cut short by the env file, with the meant length, is refused with the count that arrived and neither the number written nor a character of the value', () => {
   // What node's reader hands over for an unquoted  SEED_PASSWORD=%^*+=#lantern  is the part before the #.
   // Characters chosen so none appears in the message.
   const cut = '%^*+='
   const message = messageFor({ SEED_PASSWORD: cut, SEED_PASSWORD_LENGTH: '12' })
   assert.match(message, /\b5 characters long\b/)
-  assert.match(message, /\bsays 12\b/)
+  assert.ok(!message.includes('12'), 'the number written on the length line is not echoed')
   for (const ch of cut) assert.ok(!message.includes(ch))
   assert.match(message, /SEED_PASSWORD_LENGTH/)
   assert.match(message, /number of characters of the password you meant/)
@@ -173,7 +173,7 @@ test('a value cut short by the env file, with the meant length, is refused with 
   assert.match(message, /#/)
 })
 
-test('the length message gives the two numbers whatever the value, and nothing of it', () => {
+test('the length message gives the count that arrived whatever the value, and nothing of it', () => {
   const a = messageFor({ SEED_PASSWORD: 'abcde', SEED_PASSWORD_LENGTH: '9' })
   const b = messageFor({ SEED_PASSWORD: 'vwxyz', SEED_PASSWORD_LENGTH: '9' })
   assert.equal(a, b)
@@ -183,7 +183,7 @@ test('the order of the checks: presence, then characters, then length', () => {
   assert.match(messageFor({ SEED_PASSWORD_LENGTH: 'x' }), /SEED_PASSWORD is not set/)
   assert.match(messageFor({ SEED_PASSWORD: 'a#b' }), /does not accept/) // no length setting at all
   assert.match(messageFor({ SEED_PASSWORD: 'abc' }), /SEED_PASSWORD_LENGTH is not set/)
-  assert.match(messageFor({ SEED_PASSWORD: 'abc', SEED_PASSWORD_LENGTH: '4' }), /characters long, but/)
+  assert.match(messageFor({ SEED_PASSWORD: 'abc', SEED_PASSWORD_LENGTH: '4' }), /characters long, which is not the length/)
 })
 
 test('the stop message for a missing value names the setting, the files, the owner and the shell rule', () => {
@@ -314,7 +314,7 @@ test('the minimum message names the minimum, holds no character of the value, an
 })
 
 test('the minimum is the last check: a short value with a wrong length is refused for its length, a short value with a forbidden character for its character', () => {
-  assert.match(messageFor({ SEED_PASSWORD: 'abcde', SEED_PASSWORD_LENGTH: '9' }), /characters long, but/)
+  assert.match(messageFor({ SEED_PASSWORD: 'abcde', SEED_PASSWORD_LENGTH: '9' }), /characters long, which is not the length/)
   assert.match(messageFor({ SEED_PASSWORD: 'ab#', SEED_PASSWORD_LENGTH: '3' }), /does not accept/)
   assert.match(messageFor({ SEED_PASSWORD: 'abcde' }), /SEED_PASSWORD_LENGTH is not set/)
 })
@@ -949,4 +949,123 @@ test('the end-of-run check bites: a catch without the exit, an empty catch, or t
   assert.ok(!refusalEndsTheRun(withCatch('')), 'an empty catch')
   assert.ok(!refusalEndsTheRun(withCatch('console.error((err as Error).message)\n    process.exit(0)')), 'exit code 0')
   assert.ok(!refusalEndsTheRun(`async function main() {\n  ${bytes}\n  ${settings}${rest}`), 'no try at all')
+})
+
+test('the length stop echoes no digit of what was written on the SEED_PASSWORD_LENGTH line, even when a password was typed there', () => {
+  // A digits-only password typed on the length line by mistake: made up, none of its digits is 5, the count that arrived.
+  const typed = '7897897'
+  const message = messageFor({ SEED_PASSWORD: 'abcde', SEED_PASSWORD_LENGTH: typed })
+  assert.match(message, /\b5 characters long\b/, 'the count the seed measured is still given')
+  for (const digit of new Set(typed)) assert.ok(!message.includes(digit), `digit ${digit} of the length line is in the message`)
+  assert.ok(!/\d{2,}/.test(message), 'no run of digits')
+  // And with a long all-digit value that Number() would print in part or in exponent form.
+  const long = '98765432109876543210987'
+  const longMessage = messageFor({ SEED_PASSWORD: 'abcde', SEED_PASSWORD_LENGTH: long })
+  for (const digit of ['7', '8', '9']) assert.ok(!longMessage.includes(digit))
+})
+
+/** The calls of console.<method>(...) in code with its whitespace removed: each one's argument text, with brackets matched. */
+function consoleCalls(body: string): string[] {
+  const calls: string[] = []
+  const start = /console\.\w+\(/g
+  let hit: RegExpExecArray | null
+  while ((hit = start.exec(body)) !== null) {
+    let depth = 1
+    let i = start.lastIndex
+    for (; i < body.length && depth > 0; i++) {
+      if (body[i] === '(') depth++
+      else if (body[i] === ')') depth--
+    }
+    calls.push(body.slice(start.lastIndex, i - 1))
+  }
+  return calls
+}
+
+const HELPER_CALL = 'password=seedPassword(process.env)'
+
+/** True when the helper's call sits alone in its own try, whose catch prints the message and ends the run with exit code 1 (and there is exactly one such call). */
+function passwordRefusalEndsTheRun(source: string): boolean {
+  const body = mainBody(source)
+  if (body === null || body.split('seedPassword(').length !== 2) return false
+  const head = 'try{' + HELPER_CALL + '}catch('
+  const at = body.indexOf(head)
+  if (at < 0) return false
+  const handler = /^(\w+)\)\{([^{}]*)\}/.exec(body.slice(at + head.length))
+  if (!handler) return false
+  const [, name, code] = handler
+  return code === `console.error((${name}asError).message)process.exit(1)`
+}
+
+/** True when the helper's return value is what the accounts get as their password, and the one console call that names the password is the done line. */
+function passwordIsTheHelpersAndOnlyTheDoneLineNamesIt(source: string): boolean {
+  const body = mainBody(source)
+  if (body === null || !body.includes(HELPER_CALL)) return false
+  if (!/import\{seedPassword,seedDoneLine\}from'\.\/seedPassword'/.test(source.replace(/\s+/g, ''))) return false
+  const sends = body.match(/upsertFirebaseUser\(([^()]*)\)/g) ?? []
+  if (sends.length === 0 || !sends.every((call) => call.endsWith(',password)'))) return false
+  const naming = consoleCalls(body).filter((args) => /\bpassword\b/.test(args))
+  return naming.length === 1 && naming[0] === '`\\n${seedDoneLine(password)}`'
+}
+
+/** True when the password helper's call comes before the first pool, the first requireEnv and any connection. */
+function passwordHelperComesBeforeAnyConnection(source: string): boolean {
+  const body = mainBody(source)
+  if (body === null) return false
+  const helper = body.indexOf(HELPER_CALL)
+  if (helper < 0) return false
+  const found = ['newpg.Pool', 'requireEnv(', '.connect(', 'firebaseAuth(', 'upsertFirebaseUser('].map((text) => body.indexOf(text))
+  return found[0]! >= 0 && found.every((at) => at < 0 || helper < at)
+}
+
+const GOOD_TRY = 'try {\n    password = seedPassword(process.env)\n  } catch (err) {\n    console.error((err as Error).message)\n    process.exit(1)\n  }'
+const POOL = "const p = new pg.Pool({ connectionString: requireEnv('X') })"
+const MAIN_WITH = (middle: string) =>
+  `async function main() {\n  let password: string\n  ${middle}\n  ${POOL}\n  await upsertFirebaseUser(a, b, password)\n  console.log(\`\\n\${seedDoneLine(password)}\`)\n}`
+const HELPER_IMPORT = "import { seedPassword, seedDoneLine } from './seedPassword'\n"
+
+test("a refusal of the password helper ends the run: seed.ts's second catch prints the message and exits with code 1", () => {
+  const source = readFileSync(new URL('./seed.ts', import.meta.url), 'utf8')
+  assert.ok(source.includes('async function main()'), 'the right file was read')
+  assert.ok(passwordRefusalEndsTheRun(source))
+})
+
+test('the helper-stop check bites: no exit, an empty catch, exit code 0, no try, or a second helper call is seen', () => {
+  assert.ok(passwordRefusalEndsTheRun(MAIN_WITH(GOOD_TRY)))
+  assert.ok(!passwordRefusalEndsTheRun(MAIN_WITH(GOOD_TRY.replace('\n    process.exit(1)', ''))), 'no exit')
+  assert.ok(!passwordRefusalEndsTheRun(MAIN_WITH(GOOD_TRY.replace('console.error((err as Error).message)\n    process.exit(1)', ''))), 'empty catch')
+  assert.ok(!passwordRefusalEndsTheRun(MAIN_WITH(GOOD_TRY.replace('exit(1)', 'exit(0)'))), 'exit code 0')
+  assert.ok(!passwordRefusalEndsTheRun(MAIN_WITH('password = seedPassword(process.env)')), 'no try')
+  assert.ok(!passwordRefusalEndsTheRun(MAIN_WITH(GOOD_TRY + '\n  password = seedPassword(process.env)')), 'a second call outside the try')
+})
+
+test("seed.ts sends the helper's value as the accounts' password, and only the done line names the password in a console call", () => {
+  const source = readFileSync(new URL('./seed.ts', import.meta.url), 'utf8')
+  assert.ok(source.includes('async function main()'), 'the right file was read')
+  assert.ok(passwordIsTheHelpersAndOnlyTheDoneLineNamesIt(source))
+})
+
+test('the password-use check bites: no import of the helpers, a literal sent, the value printed in place of the done line, or a second console call naming it', () => {
+  const source = MAIN_WITH(GOOD_TRY)
+  assert.ok(passwordIsTheHelpersAndOnlyTheDoneLineNamesIt(HELPER_IMPORT + source))
+  assert.ok(!passwordIsTheHelpersAndOnlyTheDoneLineNamesIt(source), 'no import of the helpers')
+  assert.ok(!passwordIsTheHelpersAndOnlyTheDoneLineNamesIt(HELPER_IMPORT + source.replace('upsertFirebaseUser(a, b, password)', "upsertFirebaseUser(a, b, 'x')")), 'a literal sent')
+  assert.ok(!passwordIsTheHelpersAndOnlyTheDoneLineNamesIt(HELPER_IMPORT + source.replace('seedDoneLine(password)', 'password')), 'the value printed')
+  assert.ok(!passwordIsTheHelpersAndOnlyTheDoneLineNamesIt(HELPER_IMPORT + source.replace('console.log(', 'console.log(password)\n  console.log(')), 'a second console call')
+})
+
+test('the password helper runs before the first pool, the first requireEnv and any connection in seed.ts', () => {
+  const source = readFileSync(new URL('./seed.ts', import.meta.url), 'utf8')
+  assert.ok(source.includes('async function main()'), 'the right file was read')
+  assert.ok(passwordHelperComesBeforeAnyConnection(source))
+})
+
+test('the helper-order check bites: the helper after a pool, a requireEnv, a connect or a sign-in call is seen', () => {
+  const before = (extra: string) => `async function main() {\n  ${extra}\n  ${GOOD_TRY}\n  ${POOL}\n}`
+  assert.ok(passwordHelperComesBeforeAnyConnection(MAIN_WITH(GOOD_TRY)))
+  assert.ok(!passwordHelperComesBeforeAnyConnection(before(POOL)), 'after a pool')
+  assert.ok(!passwordHelperComesBeforeAnyConnection(before("const e = requireEnv('X')")), 'after a requireEnv')
+  assert.ok(!passwordHelperComesBeforeAnyConnection(before('const c = await appPool.connect()')), 'after a connect')
+  assert.ok(!passwordHelperComesBeforeAnyConnection(before('const a = firebaseAuth()')), 'after a sign-in call')
+  assert.ok(!passwordHelperComesBeforeAnyConnection(`async function main() {\n  ${GOOD_TRY}\n}`), 'no pool at all')
+  assert.ok(!passwordHelperComesBeforeAnyConnection(`async function main() {\n  ${POOL}\n}`), 'no helper at all')
 })
