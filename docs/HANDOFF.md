@@ -74,14 +74,22 @@ posture — **it reads `pg_catalog`, deliberately** (see §6).
 
 ## 5. How to smoke test
 
-Sign a demo user in against Firebase's REST endpoint with `VITE_FIREBASE_API_KEY`, then call the
-API with `Authorization: Bearer <idToken>`:
+The smoke check is a browser sign-in: open the app in a private window, sign in as a demo user
+with `<DEMO_PASSWORD>`, and check that the account lands where the demo runbook's table says.
+
+`<DEMO_PASSWORD>`: ask the owner for it. Each run of the seed that finishes (its closing line shows) sets all four demo accounts to the value in `SEED_PASSWORD`, so that value must be the current password the owner holds; changing the password is done by the owner in the sign-in service (Firebase), never by a seed run.
+
+A developer who needs an `idToken` to call the API with `Authorization: Bearer <idToken>` never
+writes the password in a command. In bash, `read -s` takes it without showing it, and the request
+body reaches `curl` on standard input, built by bash's own `printf` (a builtin, so the password is
+on no program's command line):
 
 ```bash
-curl -s -X POST "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=$VITE_FIREBASE_API_KEY" -H 'Content-Type: application/json' -d '{"email":"demo.player1@rypgolf.com","password":"<DEMO_PASSWORD>","returnSecureToken":true}'
+read -rs -p 'Demo password: ' DEMO_PASSWORD; echo
+printf '{"email":"demo.player1@rypgolf.com","password":"%s","returnSecureToken":true}' "$DEMO_PASSWORD" |
+  curl -s -X POST "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=$VITE_FIREBASE_API_KEY" -H 'Content-Type: application/json' --data-binary @-
+unset DEMO_PASSWORD
 ```
-
-`<DEMO_PASSWORD>`: ask the owner for it. Each run of the seed that finishes (its closing line shows) sets all four demo accounts to the `SEED_PASSWORD` of whoever runs it, so running it changes the password for everyone.
 
 Demo users: `demo.player1@rypgolf.com`, `demo.player2@rypgolf.com` (player2 exists specifically
 to prove cross-user isolation). A **browser navigation cannot carry an `Authorization` header** —

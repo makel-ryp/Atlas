@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { seedPassword, seedDoneLine, ALLOWED_MARKS } from './seedPassword'
-import { checkEnvFiles, checkEnvSettings, envFileTrouble } from './seedEnvFile'
+import { checkEnvFiles, checkEnvSettings, envFileTrouble, seedFailureLine } from './seedEnvFile'
 
 const LETTERS_AND_DIGITS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
 
@@ -872,6 +872,217 @@ test('a NUL byte far into a file is seen: past byte 3,000, as a Windows PowerShe
   })
 })
 
+// ── Only valid UTF-8 is read ──────────────────────────────────────────────────────────────────
+// The files are decoded with a decoder that refuses malformed UTF-8 rather than one that replaces
+// it, so "the file must be plain UTF-8" is true and not only "it has no mark and no NUL byte".
+
+/** A file holding a comment line with the given bytes in it, then the two settings with NEWER and its length. */
+function withCommentBytes(bytes: number[]): Buffer {
+  return Buffer.concat([
+    Buffer.from('# a comment of made-up words '),
+    Buffer.from(bytes),
+    Buffer.from(` and more of them\nSEED_PASSWORD=${NEWER}\nSEED_PASSWORD_LENGTH=14\n`),
+  ])
+}
+
+/** One malformed piece of UTF-8 each; none holds a NUL byte or stands at the start, so the mark and NUL checks pass them all. */
+const MALFORMED: [string, number[]][] = [
+  ['a lone 0xC3', [0xc3]],
+  ['a lone 0xFF', [0xff]],
+  ['a lone continuation byte', [0x80]],
+  ['an overlong encoding', [0xc0, 0xaf]],
+  ['a surrogate written as UTF-8', [0xed, 0xa0, 0x80]],
+  ['a three-byte sequence cut short', [0xe2, 0x82]],
+]
+
+const NOT_UTF8_MESSAGE =
+  '.env.local is not valid UTF-8 text. Save the file again as UTF-8 without a byte-order mark, in an editor, and run the seed again. Nothing was changed.'
+
+test('a file with one malformed byte in a comment, whose two settings still look right to node, is refused', () => {
+  const handed = { SEED_PASSWORD: NEWER, SEED_PASSWORD_LENGTH: '14' }
+  for (const [how, bytes] of MALFORMED) {
+    const file = withCommentBytes(bytes)
+    assert.equal(file.indexOf(0), -1, `${how}: no NUL byte`)
+    assert.equal(envFileTrouble(file), 'not-utf8', how)
+    inTempFolder((folder) => {
+      writeFileSync(join(folder, '.env.local'), file)
+      assert.deepEqual(whatNodeReads(join(folder, '.env.local')), handed, `${how}: node reads the two settings as handed`)
+      assert.equal(settingsRefusal(folder, handed), NOT_UTF8_MESSAGE, how)
+      assert.throws(() => checkEnvFiles(folder, ['.env.local']), (err: Error) => err.message === NOT_UTF8_MESSAGE, how)
+    })
+  }
+})
+
+test('an ordinary UTF-8 file with non-ASCII characters in a comment still passes: an accent, an em dash, a character outside the BMP', () => {
+  const handed = { SEED_PASSWORD: NEWER, SEED_PASSWORD_LENGTH: '14' }
+  for (const comment of ['# café', '# made-up words — more of them', '# über \u{1F600}']) {
+    const text = `${comment}\nSEED_PASSWORD=${NEWER}\r\nSEED_PASSWORD_LENGTH=14\n`
+    assert.equal(envFileTrouble(Buffer.from(text, 'utf8')), null, comment)
+    inTempFolder((folder) => {
+      writeFileSync(join(folder, '.env.local'), text, 'utf8')
+      assert.deepEqual(whatNodeReads(join(folder, '.env.local')), handed, comment)
+      assert.doesNotThrow(() => checkEnvSettings(folder, ENV_FILES, handed), comment)
+    })
+  }
+})
+
+test('the not-UTF-8 message is fixed: the same words whatever the bytes, and no byte, offset or word of the file', () => {
+  inTempFolder((folder) => {
+    for (const [how, bytes] of MALFORMED) {
+      writeFileSync(join(folder, '.env.local'), withCommentBytes(bytes))
+      let message = ''
+      try {
+        checkEnvFiles(folder, ['.env.local'])
+      } catch (err) {
+        message = (err as Error).message
+      }
+      assert.equal(message, NOT_UTF8_MESSAGE, how)
+    }
+  })
+  assert.ok(/^[\x20-\x7e]+$/.test(NOT_UTF8_MESSAGE), 'printable ASCII only: no byte of the file and no replacement character')
+  assert.ok(!/[0-9]/.test(NOT_UTF8_MESSAGE.split('UTF-8').join('')), 'no offset: no digit but the 8 of UTF-8')
+  for (const word of [...MADE_UP_WORDS, 'made-up', 'comment']) assert.ok(!NOT_UTF8_MESSAGE.includes(word), word)
+})
+
+test("a file that cannot be read stops with a message of the seed's own: its name and an error code, no path and no text of the system's error", () => {
+  inTempFolder((folder) => {
+    // A folder under the file's name: reading it fails with an error of the system's.
+    mkdirSync(join(folder, '.env.local'))
+    let message = ''
+    try {
+      checkEnvFiles(folder, ['.env.local'])
+    } catch (err) {
+      message = (err as Error).message
+    }
+    assert.match(message, /^\.env\.local could not be read \(error code E[A-Z]+\)\. Nothing was changed\./)
+    assert.ok(!message.includes(folder), 'no path')
+    assert.ok(!/illegal|operation|directory|, read/i.test(message), "no text of the system's error")
+    assert.equal(settingsRefusal(folder, { SEED_PASSWORD: NEWER, SEED_PASSWORD_LENGTH: '14' }), message)
+  })
+})
+
+// ── A failure prints no error's own text ─────────────────────────────────────────────────────
+// What a downstream library puts in an error (its message, stack, or any field) is never printed:
+// only the step the seed was at, and a code or a standard error name of a known shape.
+
+const STEP = 'writing a demo account to the database'
+const UNSHOWN = `seed failed while ${STEP}. The error's own text is not shown, since it could hold a value.`
+
+/** An error whose message, stack and other fields hold made-up words, as a library's error might hold a value. */
+function loadedError(fields: Record<string, unknown>): Error {
+  const err = new Error(`could not sign in with ${NEWER}`)
+  err.stack = `Error: ${NEWER}\n    at somewhere (${OLDER})`
+  Object.assign(err, { detail: OLDER, password: NEWER, config: { password: NEWER } }, fields)
+  return err
+}
+
+test('the failure line names the step and an error code of a known shape, and nothing else of the error', () => {
+  for (const code of ['auth/user-not-found', 'auth/invalid-password', 'app/invalid-credential', 'ECONNREFUSED', 'ENOTFOUND', 'ERR_INVALID_ARG_TYPE', '28P01', '42501', 'XX000']) {
+    const line = seedFailureLine(STEP, loadedError({ code }))
+    assert.equal(line, `seed failed while ${STEP} (error code ${code}). The error's own text is not shown, since it could hold a value.`)
+  }
+})
+
+test('a code of another shape is not shown, and then only a standard error name is', () => {
+  const notCodes: unknown[] = [NEWER, 'Purple-Giraffe', 'has a space', 'A', 'X'.repeat(65), '28p01', 'auth/', 'ECONN\nREFUSED', '', 42, { toString: () => 'ECONNREFUSED' }, null]
+  for (const code of notCodes) {
+    assert.equal(seedFailureLine(STEP, loadedError({ code })), UNSHOWN.replace('. The', ' (Error). The'), String(code))
+  }
+  const typeError = Object.assign(new TypeError(`bad ${NEWER}`), { detail: OLDER })
+  assert.equal(seedFailureLine(STEP, typeError), UNSHOWN.replace('. The', ' (TypeError). The'))
+  for (const name of ['FirebaseAuthError', NEWER, 'DatabaseError']) {
+    const err = loadedError({})
+    err.name = name
+    assert.equal(seedFailureLine(STEP, err), UNSHOWN, name)
+  }
+})
+
+test('the failure line holds nothing of what was thrown when it is not an error: a string, an object, null, undefined, or one whose fields throw', () => {
+  const throwing = Object.defineProperty({}, 'code', { get: () => { throw new Error(NEWER) } })
+  for (const thrown of [NEWER, { message: NEWER, code: NEWER }, { name: 'TypeError', message: NEWER }, null, undefined, throwing]) {
+    assert.equal(seedFailureLine(STEP, thrown), UNSHOWN)
+  }
+})
+
+/** seed.ts's code with its comments taken out, whitespace kept. */
+function codeOf(source: string): string {
+  return source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+}
+
+/**
+ * The console calls in the code that print an error the seed did not make itself: any that names a
+ * caught error or reaches for a message, stack or cause, other than the seed's own check messages
+ * (exactly twice: main's first two catches, pinned above) and the failure line.
+ */
+function rawErrorPrints(source: string): string[] {
+  const code = codeOf(source)
+  const caught = new Set<string>()
+  for (const hit of code.matchAll(/catch\s*\(\s*(\w+)/g)) caught.add(hit[1]!)
+  for (const hit of code.matchAll(/\.catch\(\s*\(?\s*(\w+)\s*\)?\s*=>/g)) caught.add(hit[1]!)
+  const offenders: string[] = []
+  let own = 0
+  for (const args of consoleCalls(code)) {
+    const flat = args.replace(/\s+/g, '')
+    const names = [...caught].filter((name) => new RegExp(`(?<![\\w$.])${name}(?![\\w$])`).test(args))
+    if (names.length === 0 && !/\.(message|stack|cause|errors)\b/.test(args)) continue
+    if (names.length === 1 && flat === `(${names[0]}asError).message`) {
+      own++
+      continue
+    }
+    if (names.length === 1 && flat === `seedFailureLine(step,${names[0]})`) continue
+    offenders.push(flat)
+  }
+  if (own !== 2) offenders.push(`the own check messages printed ${own} times, not twice`)
+  return offenders
+}
+
+/** True when seed.ts ends with main().catch printing only the failure line and ending the run with code 1. */
+function finalCatchPrintsOnlyTheLine(source: string): boolean {
+  const flat = codeOf(source).replace(/\s+/g, '')
+  return /main\(\)\.catch\(\(?(\w+)\)?=>\{console\.error\(seedFailureLine\(step,\1\)\)process\.exit\(1\)\}\)$/.test(flat)
+}
+
+/** True when every value given to `step` is a quoted string of plain words, and there are at least three. */
+function stepsArePlainWords(source: string): boolean {
+  const sets = [...codeOf(source).matchAll(/(?<![\w$.])step\s*=(?!=)\s*([^\r\n]*)/g)].map((hit) => hit[1]!.trim())
+  return sets.length >= 3 && sets.every((value) => /^'[A-Za-z_ -]+'$/.test(value))
+}
+
+test('seed.ts prints no raw error: no console call names a caught error or its message, except its own check messages and the failure line', () => {
+  const source = readFileSync(new URL('./seed.ts', import.meta.url), 'utf8')
+  assert.ok(source.includes('async function main()'), 'the right file was read')
+  assert.deepEqual(rawErrorPrints(source), [])
+  assert.ok(finalCatchPrintsOnlyTheLine(source), 'main().catch prints the failure line only, and exits with code 1')
+  assert.ok(stepsArePlainWords(source), 'every step is plain words')
+})
+
+test('the raw-error check bites: the old final catch, a message, a stack, a template, String(), a third own-message print, or a step built from a value is seen', () => {
+  const own = '  } catch (err) {\n    console.error((err as Error).message)\n    process.exit(1)\n  }'
+  const steps = "let step = 'starting'\nstep = 'opening the pools'\nstep = 'writing rows'\n"
+  const source = (last: string, extra = '') =>
+    `${steps}async function main() {\n  try {\n    a()\n${own}\n  try {\n    b()\n${own}\n  ${extra}\n}\n\n${last}\n`
+  const good = 'main().catch((err) => {\n  console.error(seedFailureLine(step, err))\n  process.exit(1)\n})'
+  assert.deepEqual(rawErrorPrints(source(good)), [])
+  assert.ok(finalCatchPrintsOnlyTheLine(source(good)))
+  assert.ok(stepsArePlainWords(source(good)))
+  const old = "main().catch((err) => {\n  console.error('seed failed:', err)\n  process.exit(1)\n})"
+  assert.notDeepEqual(rawErrorPrints(source(old)), [], 'the old final catch')
+  assert.ok(!finalCatchPrintsOnlyTheLine(source(old)), 'the old final catch')
+  assert.notDeepEqual(rawErrorPrints(source(good.replace('seedFailureLine(step, err)', '(err as Error).message'))), [], 'a third own-message print')
+  assert.ok(!finalCatchPrintsOnlyTheLine(source(good.replace('\n  process.exit(1)', ''))), 'no exit')
+  for (const extra of [
+    'try { c() } catch (e) { console.log(e.stack) }',
+    'try { c() } catch (e) { console.error(`failed: ${e}`) }',
+    'try { c() } catch (e) { console.error(String(e)) }',
+    'x.catch((error) => console.warn(error))',
+    'x.catch(problem => { console.info(problem.code, problem) })',
+    'try { c() } catch { console.error(lastError.message) }',
+  ]) {
+    assert.notDeepEqual(rawErrorPrints(source(good, extra)), [], extra)
+  }
+  assert.ok(!stepsArePlainWords(source(good).replace("step = 'writing rows'", 'step = `writing ${person.email}`')), 'a step built from a value')
+})
+
 /** The code of seed.ts's main(), comments and all whitespace taken out, a trailing comma before a closing bracket dropped. */
 function mainBody(source: string): string | null {
   const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
@@ -915,7 +1126,7 @@ function refusalEndsTheRun(source: string): boolean {
 test('seed.ts makes the byte check, then the settings check, as the first thing main does, before the password helper and before any pool or connection', () => {
   const source = readFileSync(new URL('./seed.ts', import.meta.url), 'utf8')
   assert.ok(source.includes('async function main()'), 'the right file was read')
-  assert.match(source, /import \{ checkEnvFiles, checkEnvSettings \} from '\.\/seedEnvFile'/)
+  assert.match(source, /import \{ checkEnvFiles, checkEnvSettings, seedFailureLine \} from '\.\/seedEnvFile'/)
   assert.ok(envChecksComeFirst(source))
 })
 

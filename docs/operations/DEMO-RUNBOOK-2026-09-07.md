@@ -22,7 +22,7 @@ writes to the same `ryp-core` database the hosted app reads:
 cd ~/dev/ATR/atlas && npm run seed
 ```
 
-The seed sets every demo account's password to `SEED_PASSWORD`. Set `SEED_PASSWORD` and `SEED_PASSWORD_LENGTH` (the number of characters in the password) once each, each on its own line, in `.env.local` (or `.env` if there is no `.env.local`), and change a value in place, in an editor. Ask the owner for the value before the day, not at the cold start. The password must be at least 6 characters long. The seed stops with a message, and changes nothing, when the env file does not hold that. A finished run ends with a closing line that gives the password's length; if it does not show, do what the message says and run the seed again.
+The seed sets every demo account's password to the value in `SEED_PASSWORD`, so that value must be the current password the owner holds; changing the password is done by the owner in the sign-in service (Firebase), never by a seed run. Set `SEED_PASSWORD` and `SEED_PASSWORD_LENGTH` (the number of characters in the password) once each, each on its own line, in `.env.local` (or `.env` if there is no `.env.local`), and change a value in place, in an editor. Ask the owner for the value before the day, not at the cold start. The password must be at least 6 characters long. The seed stops with a message, and changes nothing, when the env file does not hold that. A finished run ends with a closing line that gives the password's length; if it does not show, do what the message says and run the seed again.
 
 **On Windows, do not use `npm run seed`:** with npm's default settings it does not reach node there. Start the seed with node directly, from the repo's folder: `node --env-file=.env.local --import tsx/esm scripts/seed.ts`, or with `--env-file=.env` on a PC that has no `.env.local`. Look for the closing line either way.
 
@@ -57,7 +57,7 @@ the fix is `npm run seed`, not the URL.
 | `demo.coach@rypgolf.com` | `<DEMO_PASSWORD>` | Sam Ellis, coach |
 | `demo.admin@rypgolf.com` | `<DEMO_PASSWORD>` | Ops, admin |
 
-`<DEMO_PASSWORD>`: ask the owner for it. Each run of the seed that finishes (its closing line shows) sets all four demo accounts to the `SEED_PASSWORD` of whoever runs it, so running it changes the password for everyone.
+`<DEMO_PASSWORD>`: ask the owner for it. Each run of the seed that finishes (its closing line shows) sets all four demo accounts to the value in `SEED_PASSWORD`, so that value must be the current password the owner holds; changing the password is done by the owner in the sign-in service (Firebase), never by a seed run.
 
 ⚠️ **Do not run `npm run seed` mid-demo.** It resets the pending coach edge, which step 4 needs, and
 it reopens every intake.

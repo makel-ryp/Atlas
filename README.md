@@ -46,10 +46,10 @@ npm run seed
 
 Creates two players, a coach, a `coach_of` edge between them, and a `golf.handicap_history` row per
 player — in Firebase *and* in the database, because `firebase_uid` is the join key and a row with
-an invented uid is an account nobody can sign into. Idempotent; re-running resets the values and the
-password.
+an invented uid is an account nobody can sign into. Idempotent; re-running resets the values, and
+sets the password again to the value in `SEED_PASSWORD` (below).
 
-The seed needs two settings (see `.env.example`): `SEED_PASSWORD`, the password it sets on every seeded account, and `SEED_PASSWORD_LENGTH`, its number of characters. Set them once each, each on its own line, in `.env.local` (or `.env` if there is no `.env.local`), and change a value in place, in an editor. The password may hold only the letters A-Z and a-z, the digits and `! @ % ^ * - _ + = . , : ?`, with no quotes and no spaces around it, and must be at least 6 characters long. The seed stops with a message, and changes nothing, when the env file does not hold that. A finished run ends with a closing line that gives the password's length; if it does not show, do what the message says and run the seed again. The owner gives out the value. Test the checks with `npm run test:seed`.
+The seed needs two settings (see `.env.example`): `SEED_PASSWORD`, the password it sets on every seeded account, and `SEED_PASSWORD_LENGTH`, its number of characters. Since a run sets the accounts to the value in `SEED_PASSWORD`, that value must be the current password the owner holds; changing the password is done by the owner in the sign-in service (Firebase), never by a seed run. Set them once each, each on its own line, in `.env.local` (or `.env` if there is no `.env.local`), and change a value in place, in an editor. The password may hold only the letters A-Z and a-z, the digits and `! @ % ^ * - _ + = . , : ?`, with no quotes and no spaces around it, and must be at least 6 characters long. The seed stops with a message, and changes nothing, when the env file does not hold that. A finished run ends with a closing line that gives the password's length; if it does not show, do what the message says and run the seed again. The owner gives out the value. Test the checks with `npm run test:seed`.
 
 **On Windows, do not use `npm run seed`:** with npm's default settings it does not reach node there. Start the seed with node directly, from the repo's folder: `node --env-file=.env.local --import tsx/esm scripts/seed.ts`, or with `--env-file=.env` on a PC that has no `.env.local`. Everything above holds for this command too.
 

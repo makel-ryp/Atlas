@@ -40,7 +40,7 @@ import {
   atlasIntakeSubmissions,
 } from '@ryp/eco/schema'
 import { seedPassword, seedDoneLine } from './seedPassword'
-import { checkEnvFiles, checkEnvSettings } from './seedEnvFile'
+import { checkEnvFiles, checkEnvSettings, seedFailureLine } from './seedEnvFile'
 
 interface SeedPerson {
   email: string
@@ -160,6 +160,10 @@ async function upsertFirebaseUser(
   }
 }
 
+// What the seed is doing, for the one line it prints if the run fails. Plain words only, never a
+// value: the failure line shows this and an error code, never the error's own text.
+let step = 'starting'
+
 async function main() {
   // Very first, before the checks below and before any connection: the env files this seed is
   // started with must be plain UTF-8 text, and hold each of the two settings once, on a line of its
@@ -185,6 +189,7 @@ async function main() {
     process.exit(1)
   }
 
+  step = 'reading DATABASE_URL and BILLING_DATABASE_URL'
   const appPool = new pg.Pool({ connectionString: requireEnv('DATABASE_URL') })
   const billingPool = new pg.Pool({ connectionString: requireEnv('BILLING_DATABASE_URL') })
 
@@ -192,7 +197,9 @@ async function main() {
     const seeded: { person: SeedPerson; userId: string; firebaseUid: string }[] = []
 
     for (const person of PEOPLE) {
+      step = 'setting a demo account up in the sign-in service'
       const firebaseUid = await upsertFirebaseUser(person.email, person.displayName, password)
+      step = 'writing a demo account to the database'
 
       // Mirrors eco's attachUser cold start: app.firebase_uid set, no user id yet, so the insert
       // is authorised by `users_insert`'s firebase_uid = app_private.firebase_uid() branch.
@@ -359,6 +366,7 @@ async function main() {
     // coach cannot approve their own request, which is what stops a coach granting themselves read
     // access to any player whose UUID they happen to know. Seeding it any other way would leave the
     // demo running on a path the product does not have.
+    step = 'linking the coach to the players'
     const coach = seeded.find((s) => s.person.role === 'coach')
     const firstPlayer = seeded.find((s) => s.person.role === 'user')
     if (coach && firstPlayer) {
@@ -451,6 +459,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error('seed failed:', err)
+  console.error(seedFailureLine(step, err))
   process.exit(1)
 })
