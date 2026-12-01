@@ -142,7 +142,9 @@ function requireEnv(name: string): string {
 }
 
 // Reuse an existing auth user rather than failing on email-already-exists, so the script can be
-// re-run. The password is reset on every run so a forgotten demo password is never a blocker.
+// re-run. Every run sets each account's password to the value in SEED_PASSWORD, which must be the
+// current owner-held password. A forgotten password is the owner's to give out or to change in the
+// sign-in service, never by a seed run.
 async function upsertFirebaseUser(
   email: string,
   displayName: string,
