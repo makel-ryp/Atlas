@@ -16,12 +16,16 @@ function packageName(spec: string): string {
   return spec.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0]!;
 }
 
-/** Every module name a source text imports, how many name their module by an expression, and how often createRequire is named. */
-function specifiersOf(text: string, fileName = 'x.ts'): { names: string[]; opaque: number; createRequire: number; risky: string[] } {
+/**
+ * Every module name a source text imports, how many name their module by an expression, how often createRequire is named, and how
+ * often `require` is used in any way but a direct call with one literal string (`requireOther`).
+ */
+function specifiersOf(text: string, fileName = 'x.ts'): { names: string[]; opaque: number; createRequire: number; risky: string[]; requireOther: number } {
   const sf = ts.createSourceFile(fileName, text, ts.ScriptTarget.ES2022, true);
   const names: string[] = [];
   let opaque = 0;
   let createRequire = 0;
+  let requireOther = 0;
   const risky: string[] = [];
   const isLiteral = (e: ts.Node): e is ts.StringLiteral | ts.NoSubstitutionTemplateLiteral => ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e);
   const visit = (n: ts.Node): void => {
@@ -30,6 +34,15 @@ function specifiersOf(text: string, fileName = 'x.ts'): { names: string[]; opaqu
     else if (ts.isStringLiteral(n) && n.text === 'createRequire') createRequire++;
     // other ways to load a module that the walk cannot see: the loader's own entry points, and a key made at run time on the objects that hold them
     if ((ts.isIdentifier(n) || isLiteral(n)) && (n.text === 'getBuiltinModule' || n.text === '_load')) risky.push(n.text);
+    // THE RULE for `require`: the one use the walk can read is a direct call with one literal string, `require('name')`. Any other
+    // use hands the loader on or calls it another way ((0, require)(...), require.call, require.apply, const r = require, [require],
+    // { require }, f(require), x.require, x['require'], require.resolve, a second argument), so what it loads cannot be seen.
+    if (ts.isIdentifier(n) && n.text === 'require') {
+      const p = n.parent;
+      const direct = p !== undefined && ts.isCallExpression(p) && p.expression === n && p.arguments.length === 1 && isLiteral(p.arguments[0]!);
+      if (!direct) requireOther++;
+    }
+    if (ts.isElementAccessExpression(n) && isLiteral(n.argumentExpression) && n.argumentExpression.text === 'require') requireOther++;
     if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === 'module' && n.name.text === 'require') risky.push('module.require');
     if (ts.isElementAccessExpression(n) && ts.isIdentifier(n.expression)) {
       const obj = n.expression.text;
@@ -55,16 +68,17 @@ function specifiersOf(text: string, fileName = 'x.ts'): { names: string[]; opaqu
     ts.forEachChild(n, visit);
   };
   visit(sf);
-  return { names, opaque, createRequire, risky };
+  return { names, opaque, createRequire, risky, requireOther };
 }
 
 /** What is wrong with one file's imports; empty when it is fine. */
 function problemsIn(text: string, fileDir: string, root: string, listed: Set<string>, runtime = false, fileName = 'x.ts'): string[] {
   const out: string[] = [];
-  const { names, opaque, createRequire, risky } = specifiersOf(text, fileName);
+  const { names, opaque, createRequire, risky, requireOther } = specifiersOf(text, fileName);
   if (runtime && createRequire > 0) out.push('createRequire is not allowed in source that runs: it loads packages the walk cannot see');
   if (runtime) {
     for (const r of new Set(risky)) out.push(`${r} is not allowed in source that runs: it loads modules the walk cannot see`);
+    if (requireOther > 0) out.push(`require is not allowed in source that runs other than as a direct call with one literal string (${requireOther} use(s)): it loads modules the walk cannot see`);
     if (names.some((n) => n === 'module' || n === 'node:module')) out.push('node:module is not allowed in source that runs: it loads modules the walk cannot see');
   }
   if (opaque > 0) out.push(`${opaque} import(s) name their module by an expression, which cannot be checked`);
@@ -338,6 +352,72 @@ test('A5e. the walk reads .tsx and .jsx files, refuses them in the folders of so
     assert.deepEqual(checkTree(root), []);
     // the real tree holds none
     assert.deepEqual(tsFiles(simRoot).filter((f) => /\.[tj]sx$/.test(f)), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/**
+ * F3-r4: `require` used in any way but a direct call with one literal string, in source that runs. The review's two spellings, and
+ * more of the same kind: each hands `require` on, or calls it some other way, so the walk cannot see what it loads.
+ */
+const REQUIRE_OTHER_WAYS: Array<[string, string]> = [
+  ['(0, require)(...)', `module.exports = (0, require)('typescript');\n`],
+  ['require.call(...)', `module.exports = require.call(null, 'typescript');\n`],
+  ['require.apply(...)', `module.exports = require.apply(null, ['typescript']);\n`],
+  ['const r = require', `const r = require;\nmodule.exports = r('typescript');\n`],
+  ['require in an array', `module.exports = [require][0]('typescript');\n`],
+  ['require handed to a function', `const load = (f, n) => f(n);\nmodule.exports = load(require, 'typescript');\n`],
+  ['require in an object, shorthand', `const o = { require };\nmodule.exports = o.require('typescript');\n`],
+  ['require by a literal key on globalThis', `module.exports = globalThis['require']('typescript');\n`],
+  ['require.resolve', `module.exports = require.resolve('typescript');\n`],
+  ['require with a second argument', `module.exports = require('typescript', 'x');\n`],
+];
+
+for (const [label, text] of REQUIRE_OTHER_WAYS) {
+  test(`F3. require used other than as a direct call with one literal string is refused in the folders of source that runs, and allowed in tests: ${label}`, () => {
+    const root = mkdtempSync(join(tmpdir(), 'sim-imports-'));
+    try {
+      const put = (rel: string, body: string): void => {
+        mkdirSync(dirname(join(root, rel)), { recursive: true });
+        writeFileSync(join(root, rel), body);
+      };
+      put('package.json', JSON.stringify({ dependencies: { pg: '1' }, devDependencies: { typescript: '1' } }));
+      put('hub/test/uses.cjs', text);
+      assert.deepEqual(checkTree(root), [], 'a test may');
+      rmSync(join(root, 'hub/test', 'uses.cjs'));
+      for (const dir of RUNTIME_DIRS) {
+        for (const ext of ['.cjs', '.js', '.ts']) {
+          put(`${dir}/uses${ext}`, text);
+          const bad = checkTree(root);
+          assert.ok(bad.length >= 1 && bad.every((b) => b.startsWith(`${dir}/uses${ext}: `)), `${dir}/uses${ext}: ${JSON.stringify(bad)}`);
+          assert.ok(bad.some((b) => b.includes('require is not allowed in source that runs other than as a direct call with one literal string')), `${dir}/uses${ext}: ${JSON.stringify(bad)}`);
+          rmSync(join(root, dir, `uses${ext}`));
+        }
+      }
+      assert.deepEqual(checkTree(root), []);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+test('F3. a direct call of require with one literal string of a dependency stays allowed in source that runs; one of a development package is refused for that reason alone', () => {
+  const root = mkdtempSync(join(tmpdir(), 'sim-imports-'));
+  try {
+    const put = (rel: string, body: string): void => {
+      mkdirSync(dirname(join(root, rel)), { recursive: true });
+      writeFileSync(join(root, rel), body);
+    };
+    put('package.json', JSON.stringify({ dependencies: { pg: '1' }, devDependencies: { typescript: '1' } }));
+    for (const dir of RUNTIME_DIRS) {
+      put(`${dir}/ok.cjs`, "const pg = require('pg');\nconst fs = require(`node:fs`);\n");
+      assert.deepEqual(checkTree(root), [], dir);
+      put(`${dir}/dev.cjs`, "const t = require('typescript');\n");
+      assert.deepEqual(checkTree(root), [`${dir}/dev.cjs: typescript is not listed in sim/package.json`], dir);
+      rmSync(join(root, dir, 'ok.cjs'));
+      rmSync(join(root, dir, 'dev.cjs'));
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
