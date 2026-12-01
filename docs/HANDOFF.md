@@ -77,18 +77,24 @@ posture — **it reads `pg_catalog`, deliberately** (see §6).
 The smoke check is a browser sign-in: open the app in a private window, sign in as a demo user
 with `<DEMO_PASSWORD>`, and check that the account lands where the demo runbook's table says.
 
-`<DEMO_PASSWORD>`: ask the owner for it. Each run of the seed that finishes (its closing line shows) sets all four demo accounts to the value in `SEED_PASSWORD`, so that value must be the current password the owner holds; changing the password is done by the owner in the sign-in service (Firebase), never by a seed run.
+`<DEMO_PASSWORD>`: ask the owner for it. Each run of the seed that finishes (its closing line shows) sets all four demo accounts to the value in `SEED_PASSWORD`. Only the owner changes the password: everyone else's `SEED_PASSWORD` must be the current password the owner holds, and their run must never change it. The owner changes it by the sign-in service's (Firebase's) reset email, where the account's address receives mail; otherwise by his own run of the seed, from a folder whose seed has the env-file checks (`scripts/seedEnvFile.ts`), with the new value in the env file. Never delete and re-add a demo account: it would get a new uid, so the next seed run would insert second rows and orphan the old ones.
 
 A developer who needs an `idToken` to call the API with `Authorization: Bearer <idToken>` never
-writes the password in a command. In bash, `read -s` takes it without showing it, and the request
-body reaches `curl` on standard input, built by bash's own `printf` (a builtin, so the password is
-on no program's command line):
+writes the password in a command. The example below is for **bash only**; in any other shell (zsh,
+PowerShell, cmd), use the browser sign-in instead. In bash, `read -s` takes the password without
+showing it, and the request body reaches `curl` on standard input, built by bash's own `printf` (a
+builtin, so the password is on no program's command line). The block is wrapped in `{ ... }` so that
+bash reads all of it before `read` asks for the password: pasted unwrapped into a bash without
+bracketed paste (macOS's `/bin/bash`, any bash before 5.1), `read` would take the next pasted line as
+the password and `curl` would then wait on the terminal with what you type shown.
 
 ```bash
-read -rs -p 'Demo password: ' DEMO_PASSWORD; echo
-printf '{"email":"demo.player1@rypgolf.com","password":"%s","returnSecureToken":true}' "$DEMO_PASSWORD" |
-  curl -s -X POST "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=$VITE_FIREBASE_API_KEY" -H 'Content-Type: application/json' --data-binary @-
-unset DEMO_PASSWORD
+{
+  read -rs -p 'Demo password: ' DEMO_PASSWORD; echo
+  printf '{"email":"demo.player1@rypgolf.com","password":"%s","returnSecureToken":true}' "$DEMO_PASSWORD" |
+    curl -s -X POST "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=$VITE_FIREBASE_API_KEY" -H 'Content-Type: application/json' --data-binary @-
+  unset DEMO_PASSWORD
+}
 ```
 
 Demo users: `demo.player1@rypgolf.com`, `demo.player2@rypgolf.com` (player2 exists specifically

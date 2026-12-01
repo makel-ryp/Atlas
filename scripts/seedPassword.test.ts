@@ -313,6 +313,14 @@ test('the minimum message names the minimum, holds no character of the value, an
   assert.equal(message, messageFor(both('1')))
 })
 
+test('the minimum message sends the reader to the owner for the current password, and does not tell them to choose one', () => {
+  // The sign-in service holds no password under 6 characters, so a short value is never the current one.
+  const message = messageFor(both('abcde'))
+  assert.match(message, /Ask the owner for the current password/)
+  assert.match(message, /only the owner changes the password/)
+  assert.ok(!/[Cc]hoose a longer|[Cc]hoose a new|pick a/.test(message), message)
+})
+
 test('the minimum is the last check: a short value with a wrong length is refused for its length, a short value with a forbidden character for its character', () => {
   assert.match(messageFor({ SEED_PASSWORD: 'abcde', SEED_PASSWORD_LENGTH: '9' }), /characters long, which is not the length/)
   assert.match(messageFor({ SEED_PASSWORD: 'ab#', SEED_PASSWORD_LENGTH: '3' }), /does not accept/)
@@ -961,9 +969,11 @@ test("a file that cannot be read stops with a message of the seed's own: its nam
   })
 })
 
-// ── A failure prints no error's own text ─────────────────────────────────────────────────────
-// What a downstream library puts in an error (its message, stack, or any field) is never printed:
-// only the step the seed was at, and a code or a standard error name of a known shape.
+// ── The failure line holds no error's own text ───────────────────────────────────────────────
+// What a downstream library puts in an error (its message, stack, or any field) is never in the
+// line the seed's own handler prints: only the step the seed was at, and a code or a standard error
+// name of a known shape. (An error raised outside main's promise can still be printed by node or by
+// the database helper; these tests cannot see that, and do not claim it.)
 
 const STEP = 'writing a demo account to the database'
 const UNSHOWN = `seed failed while ${STEP}. The error's own text is not shown, since it could hold a value.`
@@ -1004,37 +1014,90 @@ test('the failure line holds nothing of what was thrown when it is not an error:
   }
 })
 
+test('the failure line never throws: a revoked Proxy, a Proxy whose getPrototypeOf trap throws, and one whose every trap throws, each give the fixed line', () => {
+  const { proxy: revoked, revoke } = Proxy.revocable({}, {})
+  revoke()
+  const prototypeTrap = new Proxy(new Error(NEWER), {
+    getPrototypeOf() {
+      throw new Error(NEWER)
+    },
+  })
+  const boom = () => {
+    throw new Error(NEWER)
+  }
+  const everyTrap = new Proxy(new Error(NEWER), {
+    get: boom,
+    has: boom,
+    getPrototypeOf: boom,
+    getOwnPropertyDescriptor: boom,
+    ownKeys: boom,
+  })
+  for (const thrown of [revoked, prototypeTrap, everyTrap]) {
+    let line = ''
+    assert.doesNotThrow(() => {
+      line = seedFailureLine(STEP, thrown)
+    })
+    assert.equal(line, UNSHOWN)
+  }
+})
+
 /** seed.ts's code with its comments taken out, whitespace kept. */
 function codeOf(source: string): string {
   return source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
 }
 
 /**
- * The console calls in the code that print an error the seed did not make itself: any that names a
- * caught error or reaches for a message, stack or cause, other than the seed's own check messages
- * (exactly twice: main's first two catches, pinned above) and the failure line.
+ * Every console call in the code (comments taken out), in the order they stand: its method and its
+ * argument text, all whitespace taken out, brackets matched.
  */
-function rawErrorPrints(source: string): string[] {
-  const code = codeOf(source)
-  const caught = new Set<string>()
-  for (const hit of code.matchAll(/catch\s*\(\s*(\w+)/g)) caught.add(hit[1]!)
-  for (const hit of code.matchAll(/\.catch\(\s*\(?\s*(\w+)\s*\)?\s*=>/g)) caught.add(hit[1]!)
-  const offenders: string[] = []
-  let own = 0
-  for (const args of consoleCalls(code)) {
-    const flat = args.replace(/\s+/g, '')
-    const names = [...caught].filter((name) => new RegExp(`(?<![\\w$.])${name}(?![\\w$])`).test(args))
-    if (names.length === 0 && !/\.(message|stack|cause|errors)\b/.test(args)) continue
-    if (names.length === 1 && flat === `(${names[0]}asError).message`) {
-      own++
-      continue
+function outputCalls(source: string): string[] {
+  const flat = codeOf(source).replace(/\s+/g, '')
+  const calls: string[] = []
+  const start = /console\.(\w+)\(/g
+  let hit: RegExpExecArray | null
+  while ((hit = start.exec(flat)) !== null) {
+    let depth = 1
+    let i = start.lastIndex
+    for (; i < flat.length && depth > 0; i++) {
+      if (flat[i] === '(') depth++
+      else if (flat[i] === ')') depth--
     }
-    if (names.length === 1 && flat === `seedFailureLine(step,${names[0]})`) continue
-    offenders.push(flat)
+    calls.push(`${hit[1]}(${flat.slice(start.lastIndex, i - 1)})`)
   }
-  if (own !== 2) offenders.push(`the own check messages printed ${own} times, not twice`)
-  return offenders
+  return calls
 }
+
+/**
+ * A whitelist of what the code may print. True only when its console calls are exactly the ones
+ * listed, in that order, by method and text; `console` is named nowhere else (no alias, no import of
+ * it, no bracket access); and nothing names stdout or stderr or calls a write.
+ */
+function outputIsExactly(source: string, allowed: readonly string[]): boolean {
+  const code = codeOf(source)
+  const calls = outputCalls(source)
+  // counted with the whitespace kept, so a name cannot run on into the next line's first word
+  const mentions = code.match(/(?<![\w$])console(?![\w$])/g)?.length ?? 0
+  if (mentions !== calls.length) return false
+  if (/\bstd(out|err)\b|\.write\(|writeSync\(/.test(code)) return false
+  return calls.length === allowed.length && calls.every((call, i) => call === allowed[i])
+}
+
+/** Everything seed.ts prints, as outputCalls gives it: its own messages, the account ticks, the closing line and the failure line. */
+const SEED_OUTPUT = [
+  // requireEnv: a database setting that is not set, by name only
+  String.raw`error(${'`'}${'${'}name}isnotset.Putitin.env.local(or.envifthereisno.env.local),as.env.exampleshows,andruntheseedagain.Nothingwaschanged.${'`'})`,
+  // main's first two catches: the env-file checks' and the password helper's own messages
+  'error((errasError).message)',
+  'error((errasError).message)',
+  // a tick per account and per coach edge: addresses and names the file itself holds, never the password
+  String.raw`log(${'`'}✓${'${'}person.email.padEnd(30)}${'${'}person.role.padEnd(6)}${'${'}userId}${'`'})`,
+  String.raw`log(${'`'}✓coach_of:${'${'}coach.person.displayName}->${'${'}firstPlayer.person.displayName}(requested,thenapprovedbytheplayer)${'`'},)`,
+  String.raw`log(${'`'}✓coach_of:${'${'}coach.person.displayName}->${'${'}secondPlayer.person.displayName}(PENDING—leftunapproveddeliberately)${'`'},)`,
+  // the closing line: the password's length only
+  String.raw`log(${'`'}\n${'${'}seedDoneLine(password)}${'`'})`,
+  // main().catch: the failure line
+  'error(seedFailureLine(step,err))',
+]
 
 /** True when seed.ts ends with main().catch printing only the failure line and ending the run with code 1. */
 function finalCatchPrintsOnlyTheLine(source: string): boolean {
@@ -1042,45 +1105,120 @@ function finalCatchPrintsOnlyTheLine(source: string): boolean {
   return /main\(\)\.catch\(\(?(\w+)\)?=>\{console\.error\(seedFailureLine\(step,\1\)\)process\.exit\(1\)\}\)$/.test(flat)
 }
 
-/** True when every value given to `step` is a quoted string of plain words, and there are at least three. */
-function stepsArePlainWords(source: string): boolean {
-  const sets = [...codeOf(source).matchAll(/(?<![\w$.])step\s*=(?!=)\s*([^\r\n]*)/g)].map((hit) => hit[1]!.trim())
-  return sets.length >= 3 && sets.every((value) => /^'[A-Za-z_ -]+'$/.test(value))
+/**
+ * A whitelist of the uses of `step`. True only when every line of code that names it is one of:
+ * `let step = '<plain words>'` (exactly once), `step = '<plain words>'` alone on its line (at least
+ * three), or the final catch's `console.error(seedFailureLine(step, <name>))` (exactly once). Any
+ * other form (`+=`, `||=`, a destructuring, a template, a concatenation, another read) is refused.
+ */
+function stepIsOnlyPlainWords(source: string): boolean {
+  let declared = 0
+  let set = 0
+  let read = 0
+  for (const line of codeOf(source).split(/\r?\n/)) {
+    const uses = line.match(/(?<![\w$.])step(?![\w$])/g)?.length ?? 0
+    if (uses === 0) continue
+    if (uses > 1) return false
+    const statement = line.trim()
+    if (/^let step = '[A-Za-z_ -]+'$/.test(statement)) declared++
+    else if (/^step = '[A-Za-z_ -]+'$/.test(statement)) set++
+    else if (/^console\.error\(seedFailureLine\(step, \w+\)\)$/.test(statement)) read++
+    else return false
+  }
+  return declared === 1 && set >= 3 && read === 1
 }
 
-test('seed.ts prints no raw error: no console call names a caught error or its message, except its own check messages and the failure line', () => {
+test("seed.ts's own output is a whitelist: exactly its eight console calls, by method and text, no stdout or stderr write, and main().catch prints only the failure line", () => {
   const source = readFileSync(new URL('./seed.ts', import.meta.url), 'utf8')
   assert.ok(source.includes('async function main()'), 'the right file was read')
-  assert.deepEqual(rawErrorPrints(source), [])
+  assert.equal(outputCalls(source).length, 8, 'the eight calls were collected')
+  assert.deepEqual(outputCalls(source), SEED_OUTPUT)
+  assert.ok(outputIsExactly(source, SEED_OUTPUT))
   assert.ok(finalCatchPrintsOnlyTheLine(source), 'main().catch prints the failure line only, and exits with code 1')
-  assert.ok(stepsArePlainWords(source), 'every step is plain words')
 })
 
-test('the raw-error check bites: the old final catch, a message, a stack, a template, String(), a third own-message print, or a step built from a value is seen', () => {
-  const own = '  } catch (err) {\n    console.error((err as Error).message)\n    process.exit(1)\n  }'
-  const steps = "let step = 'starting'\nstep = 'opening the pools'\nstep = 'writing rows'\n"
-  const source = (last: string, extra = '') =>
-    `${steps}async function main() {\n  try {\n    a()\n${own}\n  try {\n    b()\n${own}\n  ${extra}\n}\n\n${last}\n`
-  const good = 'main().catch((err) => {\n  console.error(seedFailureLine(step, err))\n  process.exit(1)\n})'
-  assert.deepEqual(rawErrorPrints(source(good)), [])
-  assert.ok(finalCatchPrintsOnlyTheLine(source(good)))
-  assert.ok(stepsArePlainWords(source(good)))
-  const old = "main().catch((err) => {\n  console.error('seed failed:', err)\n  process.exit(1)\n})"
-  assert.notDeepEqual(rawErrorPrints(source(old)), [], 'the old final catch')
-  assert.ok(!finalCatchPrintsOnlyTheLine(source(old)), 'the old final catch')
-  assert.notDeepEqual(rawErrorPrints(source(good.replace('seedFailureLine(step, err)', '(err as Error).message'))), [], 'a third own-message print')
-  assert.ok(!finalCatchPrintsOnlyTheLine(source(good.replace('\n  process.exit(1)', ''))), 'no exit')
-  for (const extra of [
+test("every use of seed.ts's step is a whitelisted form: one declaration and plain-word assignments, read only by the failure line", () => {
+  const source = readFileSync(new URL('./seed.ts', import.meta.url), 'utf8')
+  assert.ok(source.includes('async function main()'), 'the right file was read')
+  assert.ok(stepIsOnlyPlainWords(source))
+})
+
+/** A small seed-shaped source for the bites tests, with its own whitelist. */
+const SHAPED_OUTPUT = ['error((errasError).message)', 'log(`done${count}`)', 'error(seedFailureLine(step,err))']
+const shaped = (inside = '', last = 'main().catch((err) => {\n  console.error(seedFailureLine(step, err))\n  process.exit(1)\n})') =>
+  [
+    "let step = 'starting'",
+    'async function main() {',
+    '  try {',
+    '    a()',
+    '  } catch (err) {',
+    '    console.error((err as Error).message)',
+    '    process.exit(1)',
+    '  }',
+    "  step = 'opening the pools'",
+    `  ${inside}`,
+    "  step = 'writing rows'",
+    "  step = 'linking rows'",
+    '  console.log(`done ${count}`)',
+    '}',
+    '',
+    last,
+    '',
+  ].join('\n')
+
+test("the output whitelist bites: each way round the old blacklist, and the shapes it saw, is refused", () => {
+  assert.ok(outputIsExactly(shaped(), SHAPED_OUTPUT))
+  assert.ok(finalCatchPrintsOnlyTheLine(shaped()))
+  const escapes = [
+    // ways round the old blacklist (the hq lead's final check of round 12)
+    ".catch((rollbackErr: unknown) => console.error('rollback failed', rollbackErr))",
+    'x.catch(async (e) => console.error(e))',
+    "appPool.on('error', (poolErr) => console.error(poolErr))",
+    "process.on('uncaughtException', (reason) => { console.error(reason) })",
+    "try { c() } catch (e) { const why = e instanceof Error ? e.message : String(e); console.error('rolled back:', why) }",
+    'try { c() } catch ({ message }) { console.error(message) }',
+    "try { c() } catch (e) { process.stderr.write(String(e) + '\\n'); throw e }",
+    "try { c() } catch (e) { process['stderr'].write(String(e)) }",
+    'const { stdout } = process',
+    'function report(x: unknown) { console.error(x) }',
+    'const say = console.error',
+    "const { error: say } = console",
+    "globalThis['console'].error(problem)",
+    'fs.writeSync(2, String(problem))',
+    // shapes the old blacklist saw
     'try { c() } catch (e) { console.log(e.stack) }',
     'try { c() } catch (e) { console.error(`failed: ${e}`) }',
-    'try { c() } catch (e) { console.error(String(e)) }',
-    'x.catch((error) => console.warn(error))',
-    'x.catch(problem => { console.info(problem.code, problem) })',
-    'try { c() } catch { console.error(lastError.message) }',
-  ]) {
-    assert.notDeepEqual(rawErrorPrints(source(good, extra)), [], extra)
-  }
-  assert.ok(!stepsArePlainWords(source(good).replace("step = 'writing rows'", 'step = `writing ${person.email}`')), 'a step built from a value')
+    'console.error((err as Error).message)',
+  ]
+  for (const inside of escapes) assert.ok(!outputIsExactly(shaped(inside), SHAPED_OUTPUT), inside)
+  const old = "main().catch((err) => {\n  console.error('seed failed:', err)\n  process.exit(1)\n})"
+  assert.ok(!outputIsExactly(shaped('', old), SHAPED_OUTPUT), 'the old final catch')
+  assert.ok(!finalCatchPrintsOnlyTheLine(shaped('', old)), 'the old final catch')
+  assert.ok(!finalCatchPrintsOnlyTheLine(shaped().replace('\n  process.exit(1)\n})', '\n})')), 'no exit')
+  assert.ok(!outputIsExactly(shaped().replace('console.log(`done ${count}`)', 'console.log(`done ${count} ${password}`)'), SHAPED_OUTPUT), 'a whitelisted call with more in it')
+  assert.ok(!outputIsExactly(shaped().replace('console.log(`done ${count}`)', 'console.error(`done ${count}`)'), SHAPED_OUTPUT), 'the same text by another method')
+})
+
+test('the step whitelist bites: a compound assignment, a destructuring, a template, a concatenation, an increment or another read is refused', () => {
+  assert.ok(stepIsOnlyPlainWords(shaped()))
+  const escapes = [
+    'step += person.email',
+    "step += ' for ' + password",
+    'step ||= person.email',
+    'step ??= person.email',
+    '[step] = [person.email]',
+    '({ step } = person)',
+    'step = `writing ${person.email}`',
+    "step = 'writing ' + person.email",
+    'step = person.email',
+    "step = 'writing rows'; step = person.email",
+    'step++',
+    'report(step)',
+    'console.log(step)',
+  ]
+  for (const inside of escapes) assert.ok(!stepIsOnlyPlainWords(shaped(inside)), inside)
+  assert.ok(!stepIsOnlyPlainWords(shaped().replace("let step = 'starting'", 'let step = `starting ${x}`')), 'a declaration built from a value')
+  assert.ok(!stepIsOnlyPlainWords(shaped().replace("  step = 'writing rows'\n  step = 'linking rows'\n", '')), 'fewer than three plain-word steps')
 })
 
 /** The code of seed.ts's main(), comments and all whitespace taken out, a trailing comma before a closing bracket dropped. */
@@ -1279,4 +1417,54 @@ test('the helper-order check bites: the helper after a pool, a requireEnv, a con
   assert.ok(!passwordHelperComesBeforeAnyConnection(before('const a = firebaseAuth()')), 'after a sign-in call')
   assert.ok(!passwordHelperComesBeforeAnyConnection(`async function main() {\n  ${GOOD_TRY}\n}`), 'no pool at all')
   assert.ok(!passwordHelperComesBeforeAnyConnection(`async function main() {\n  ${POOL}\n}`), 'no helper at all')
+})
+
+// ── The seed's own messages print as themselves ──────────────────────────────────────────────
+// A database setting that is not set is the seed's own stop, named and printed as itself, before
+// `step` is first set to anything that can fail by a foreign error (which only the failure line shows).
+
+const APP_SETTING = "requireEnv('DATABASE_URL')"
+const BILLING_SETTING = "requireEnv('BILLING_DATABASE_URL')"
+
+/** True when main() reads the two database settings once each, after the password helper and before the first `step =` and the first pool. */
+function databaseSettingsComeBeforeTheFirstStep(source: string): boolean {
+  const body = mainBody(source)
+  if (body === null || body.split('requireEnv(').length !== 3) return false
+  const helper = body.indexOf(HELPER_CALL)
+  const app = body.indexOf(APP_SETTING)
+  const billing = body.indexOf(BILLING_SETTING)
+  const firstStep = body.search(/(?<![\w$.])step=(?!=)/)
+  const pool = body.indexOf('newpg.Pool')
+  if (helper < 0 || app < 0 || billing < 0 || firstStep < 0 || pool < 0) return false
+  return helper < app && helper < billing && Math.max(app, billing) < firstStep && Math.max(app, billing) < pool
+}
+
+/** True when requireEnv prints the seed's own line for a setting that is not set (its name, no value) and ends the run with code 1, without throwing. */
+function requireEnvStopsWithItsOwnLine(source: string): boolean {
+  const flat = codeOf(source).replace(/\s+/g, '')
+  return /functionrequireEnv\(name:string\):string\{constvalue=process\.env\[name\]if\(!value\)\{console\.error\(`\$\{name\}isnotset\.[^`$]*Nothingwaschanged\.`\)process\.exit\(1\)\}returnvalue\}/.test(flat)
+}
+
+test("seed.ts checks DATABASE_URL and BILLING_DATABASE_URL before step is first set, and a missing one prints the seed's own line and exits 1", () => {
+  const source = readFileSync(new URL('./seed.ts', import.meta.url), 'utf8')
+  assert.ok(source.includes('async function main()'), 'the right file was read')
+  assert.ok(databaseSettingsComeBeforeTheFirstStep(source), 'the two settings are read before the first step and the first pool')
+  assert.ok(requireEnvStopsWithItsOwnLine(source), 'requireEnv prints its own line and exits 1')
+})
+
+test('the database-setting checks bite: the settings read after a step, after a pool, only one of them, a throw in place of the line, or no exit is seen', () => {
+  const requireEnv = (inside: string) => `function requireEnv(name: string): string {\n  const value = process.env[name]\n  if (!value) {\n${inside}\n  }\n  return value\n}\n`
+  const printed = "    console.error(`${name} is not set. Put it in .env.local. Nothing was changed.`)\n    process.exit(1)"
+  const main = (middle: string) =>
+    `async function main() {\n  ${GOOD_TRY}\n  ${middle}\n}`
+  const reads = `const a = ${APP_SETTING}\n  const b = ${BILLING_SETTING}`
+  const good = main(`${reads}\n  step = 'opening the pools'\n  const p = new pg.Pool({ connectionString: a })`)
+  assert.ok(databaseSettingsComeBeforeTheFirstStep(good))
+  assert.ok(requireEnvStopsWithItsOwnLine(requireEnv(printed)))
+  assert.ok(!databaseSettingsComeBeforeTheFirstStep(main(`step = 'reading the settings'\n  ${reads}\n  const p = new pg.Pool({ connectionString: a })`)), 'after a step (as at round 12)')
+  assert.ok(!databaseSettingsComeBeforeTheFirstStep(main(`step = 'opening the pools'\n  const p = new pg.Pool({ connectionString: ${APP_SETTING} })\n  const q = new pg.Pool({ connectionString: ${BILLING_SETTING} })`)), 'inside the pools, after a step')
+  assert.ok(!databaseSettingsComeBeforeTheFirstStep(main(`const a = ${APP_SETTING}\n  step = 'opening the pools'\n  const p = new pg.Pool({ connectionString: a })`)), 'only one of them')
+  assert.ok(!requireEnvStopsWithItsOwnLine(requireEnv("    throw new Error(`${name} is not set — copy .env.example and fill it in`)")), 'a throw in place of the line (as at round 12)')
+  assert.ok(!requireEnvStopsWithItsOwnLine(requireEnv("    console.error(`${name} is not set. Put it in .env.local. Nothing was changed.`)")), 'no exit')
+  assert.ok(!requireEnvStopsWithItsOwnLine(requireEnv("    console.error(`${name} is not set: ${value}. Nothing was changed.`)\n    process.exit(1)")), 'a value in the line')
 })

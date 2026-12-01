@@ -135,16 +135,24 @@ const schema = {
   atlasIntakeSubmissions,
 }
 
+// A database setting by name. When it is not set, this is the seed's own stop: the setting's name,
+// never a value, printed as itself, and the run ends before anything connects.
 function requireEnv(name: string): string {
   const value = process.env[name]
-  if (!value) throw new Error(`${name} is not set — copy .env.example and fill it in`)
+  if (!value) {
+    console.error(`${name} is not set. Put it in .env.local (or .env if there is no .env.local), as .env.example shows, and run the seed again. Nothing was changed.`)
+    process.exit(1)
+  }
   return value
 }
 
 // Reuse an existing auth user rather than failing on email-already-exists, so the script can be
-// re-run. Every run sets each account's password to the value in SEED_PASSWORD, which must be the
-// current owner-held password. A forgotten password is the owner's to give out or to change in the
-// sign-in service, never by a seed run.
+// re-run. Every run sets each account's password to the value in SEED_PASSWORD. Only the owner
+// changes that password: everyone else's SEED_PASSWORD must be the current owner-held value, and
+// their run must never change it. The owner changes it by the sign-in service's reset email, where
+// the account's address receives mail; otherwise by his own run of this seed, from a folder whose
+// seed has these checks, with the new value in the env file. Never delete and re-add a demo
+// account: it would get a new uid, so the next seed run would insert second rows and orphan the old.
 async function upsertFirebaseUser(
   email: string,
   displayName: string,
@@ -162,8 +170,10 @@ async function upsertFirebaseUser(
   }
 }
 
-// What the seed is doing, for the one line it prints if the run fails. Plain words only, never a
-// value: the failure line shows this and an error code, never the error's own text.
+// What the seed is doing, for the one line its own handler prints if the run fails. Plain words
+// only, never a value: the failure line shows this and an error code, never the error's own text.
+// An error raised outside main's promise (a dropped database connection, for example) can still be
+// printed by node or by the database helper, so seed output is kept out of public places.
 let step = 'starting'
 
 async function main() {
@@ -191,9 +201,14 @@ async function main() {
     process.exit(1)
   }
 
-  step = 'reading DATABASE_URL and BILLING_DATABASE_URL'
-  const appPool = new pg.Pool({ connectionString: requireEnv('DATABASE_URL') })
-  const billingPool = new pg.Pool({ connectionString: requireEnv('BILLING_DATABASE_URL') })
+  // Then the two database settings, by name: a missing one is the seed's own stop, printed as
+  // itself, before `step` is set to anything that can fail by a foreign error.
+  const appDatabaseUrl = requireEnv('DATABASE_URL')
+  const billingDatabaseUrl = requireEnv('BILLING_DATABASE_URL')
+
+  step = 'opening the two database pools'
+  const appPool = new pg.Pool({ connectionString: appDatabaseUrl })
+  const billingPool = new pg.Pool({ connectionString: billingDatabaseUrl })
 
   try {
     const seeded: { person: SeedPerson; userId: string; firebaseUid: string }[] = []

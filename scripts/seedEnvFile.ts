@@ -14,8 +14,10 @@
  * Both are handed the folder, the file names and the values, and read nothing but those files.
  * Kept apart from seedPassword.ts, which must reach for nothing outside what it is handed.
  *
- * seedFailureLine is the one line seed.ts prints when a run fails after these checks: the step it
- * was at, and an error code or standard error name of a known shape, never the error's own text.
+ * seedFailureLine is the one line seed.ts's own handler prints when a run fails after these checks:
+ * the step it was at, and an error code or standard error name of a known shape, never the error's
+ * own text. An error raised elsewhere (a dropped database connection, for example) can still be
+ * printed by node or by the database helper, so seed output is kept out of public places.
  *
  * Tested without running the seed:  npm run test:seed
  */
@@ -167,22 +169,25 @@ function errorCodeToShow(err: unknown): string | null {
 }
 
 /**
- * The one line the seed prints when a run fails: the step it was at (plain words of seed.ts's own),
- * then the error's code when it has a known shape, else its name when that is a standard one. Never
- * the error's message, stack or any other field: a library's error can hold a value.
+ * The one line the seed's own handler prints when a run fails: the step it was at (plain words of
+ * seed.ts's own), then the error's code when it has a known shape, else its name when that is a
+ * standard one. Never the error's message, stack or any other field: a library's error can hold a
+ * value. It never throws: everything that touches the error (the code, the instanceof test, the
+ * name) is inside one try, and anything that throws there leaves the line without a code or name.
  */
 export function seedFailureLine(step: string, err: unknown): string {
   let shown = ''
-  const code = errorCodeToShow(err)
-  if (code !== null) {
-    shown = ` (error code ${code})`
-  } else if (err instanceof Error) {
-    try {
+  try {
+    const code = errorCodeToShow(err)
+    if (code !== null) {
+      shown = ` (error code ${code})`
+    } else if (err instanceof Error) {
       const name: unknown = err.name
       if (typeof name === 'string' && STANDARD_ERROR_NAMES.has(name)) shown = ` (${name})`
-    } catch {
-      // a name that cannot be read is not shown
     }
+  } catch {
+    // an error that cannot be looked at (a revoked Proxy, a trap that throws) shows no code or name
+    shown = ''
   }
   return `seed failed while ${step}${shown}. The error's own text is not shown, since it could hold a value.`
 }
