@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { seedPassword, seedDoneLine, ALLOWED_MARKS } from './seedPassword'
-import { checkEnvFiles, envFileTrouble } from './seedEnvFile'
+import { checkEnvFiles, checkEnvSettings, envFileTrouble } from './seedEnvFile'
 
 const LETTERS_AND_DIGITS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
 
@@ -592,38 +592,361 @@ test('a run of these tests leaves no temporary folder behind', () => {
   assert.deepEqual(mine(), before)
 })
 
-/** True when main() makes the env-file check as its very first statement, before the password helper and before any pool or connection. */
-function envCheckComesFirst(source: string): boolean {
-  const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
-  const start = code.indexOf('async function main()')
-  if (start < 0) return false
-  const body = code.slice(code.indexOf('{', start) + 1)
-  const call = "checkEnvFiles(process.cwd(), ['.env.local', '.env'])"
-  const check = body.indexOf(call)
-  const password = body.indexOf('seedPassword(process.env)')
-  const pool = body.indexOf('new pg.Pool')
-  const required = body.indexOf('requireEnv(')
-  const connect = body.indexOf('.connect(')
-  if (check < 0 || password < 0 || pool < 0 || required < 0) return false
-  if (body.slice(0, check).replace(/\s+/g, '') !== 'try{') return false
-  return check < password && check < pool && check < required && (connect < 0 || check < connect)
+// ── The two settings in the env file: once each, on a line of its own, and what node read ──────
+// One check closes every way found so far in which an env file leaves an older password in use
+// with no sign: another encoding, a new line joined onto an old last line, a setting written twice,
+// a setting in both files. The files are made in a temporary folder of each test's own, outside the
+// repo, and hold made-up words. "What node read" is what node's own env-file reader hands a child
+// node started with --env-file on that file, with neither setting in its environment.
+
+const ENV_FILES = ['.env.local', '.env']
+const OLDER = 'orange-penguin' // 14 characters
+const NEWER = 'purple-giraffe' // 14 characters: the same length, so the length line cannot tell them apart
+const MADE_UP_WORDS = [OLDER, NEWER, 'silver-badger1', 'other-word-one']
+
+/** What node's env-file reader hands over for the two settings from this file. */
+function whatNodeReads(file: string): Record<string, string | undefined> {
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  for (const name of Object.keys(env)) {
+    if (/^(SEED_PASSWORD|SEED_PASSWORD_LENGTH|NODE_OPTIONS|NODE_TEST_CONTEXT)$/i.test(name)) delete env[name]
+  }
+  const ran = spawnSync(
+    process.execPath,
+    [`--env-file=${file}`, '-e', 'process.stdout.write(JSON.stringify([process.env.SEED_PASSWORD ?? null, process.env.SEED_PASSWORD_LENGTH ?? null]))'],
+    { env, encoding: 'utf8', windowsHide: true },
+  )
+  assert.equal(ran.status, 0, 'node read the env file')
+  const [password, length] = JSON.parse(ran.stdout) as [string | null, string | null]
+  return { SEED_PASSWORD: password ?? undefined, SEED_PASSWORD_LENGTH: length ?? undefined }
 }
 
-test('seed.ts looks at .env.local and .env as the first thing main does, before the password helper and before any pool or connection', () => {
-  const source = readFileSync(new URL('./seed.ts', import.meta.url), 'utf8')
-  assert.ok(source.includes('async function main()'), 'the right file was read')
-  assert.match(source, /import \{ checkEnvFiles \} from '\.\/seedEnvFile'/)
-  assert.ok(envCheckComesFirst(source))
+/** The message checkEnvSettings stops with; fails the test when it does not stop. */
+function settingsRefusal(folder: string, handed: Record<string, string | undefined>): string {
+  try {
+    checkEnvSettings(folder, ENV_FILES, handed)
+  } catch (err) {
+    return (err as Error).message
+  }
+  assert.fail('expected checkEnvSettings to stop')
+}
+
+/** A refusal holds no word of any value and not the length either. */
+function assertNoValue(message: string): void {
+  for (const word of MADE_UP_WORDS) assert.ok(!message.includes(word), 'no word of a value')
+  assert.ok(!/\b1[45]\b/.test(message), 'not the length')
+  assert.match(message, /Nothing was changed/)
+}
+
+/** A refusal of a setting holds no word of any value, says nothing was changed, and gives the instruction. */
+function assertPlainRefusal(message: string): void {
+  assertNoValue(message)
+  assert.ok(!/[0-9]/.test(message), 'no digit at all')
+  assert.match(message, /once each/)
+  assert.match(message, /its own line/)
+  assert.match(message, /in one env file/)
+  assert.match(message, /in place, in an editor/)
+}
+
+/** Appends lines to a file by really running a PowerShell, as a person would. */
+function powershellAppends(exe: string, file: string, how: '>>' | 'Add-Content', lines: string[]): void {
+  const quoted = lines.map((line) => `'${line}'`).join(',')
+  const command = how === '>>' ? `${quoted} >> $env:ENVTEST_FILE` : `Add-Content -Path $env:ENVTEST_FILE -Value ${quoted}`
+  const ran = spawnSync(exe, ['-NoProfile', '-NonInteractive', '-Command', command], {
+    env: { ...process.env, ENVTEST_FILE: file },
+    windowsHide: true,
+    encoding: 'utf8',
+  })
+  assert.equal(ran.status, 0, `${exe} ran ${how}`)
+}
+
+const ON_WINDOWS = process.platform === 'win32'
+const HAS_PWSH = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', 'exit 0'], { windowsHide: true }).status === 0
+const NOT_WINDOWS = 'Windows PowerShell 5.1 exists only on Windows; the same bytes are built by hand in another test'
+
+test(
+  'the encoding: a pair appended by really running Windows PowerShell 5.1 >> under an older pair is refused',
+  { skip: ON_WINDOWS ? false : NOT_WINDOWS },
+  () => {
+    inTempFolder((folder) => {
+      const file = join(folder, '.env.local')
+      writeFileSync(file, `# made-up words only\nSEED_PASSWORD=${OLDER}\nSEED_PASSWORD_LENGTH=14\n`)
+      powershellAppends('powershell.exe', file, '>>', [`SEED_PASSWORD=${NEWER}`, 'SEED_PASSWORD_LENGTH=14'])
+      const read = whatNodeReads(file)
+      assert.equal(read.SEED_PASSWORD, OLDER, 'node kept the older password: the danger this test is about')
+      const message = settingsRefusal(folder, read)
+      assert.match(message, /\.env\.local is not saved as plain UTF-8 text/)
+      assertNoValue(message)
+    })
+  },
+)
+
+test(
+  'the joined last line: a pair added by really running Add-Content in Windows PowerShell 5.1 to a file whose last line has no line break is refused',
+  { skip: ON_WINDOWS ? false : NOT_WINDOWS },
+  () => {
+    inTempFolder((folder) => {
+      const file = join(folder, '.env.local')
+      writeFileSync(file, `SEED_PASSWORD=${OLDER}\nSEED_PASSWORD_LENGTH=14`) // no line break at the end
+      powershellAppends('powershell.exe', file, 'Add-Content', [`SEED_PASSWORD=${NEWER}`, 'SEED_PASSWORD_LENGTH=14'])
+      assert.equal(envFileTrouble(readFileSync(file)), null, 'plain UTF-8: the byte check alone lets it through')
+      const read = whatNodeReads(file)
+      assert.equal(read.SEED_PASSWORD, OLDER, 'node kept the older password: the danger this test is about')
+      assert.equal(read.SEED_PASSWORD_LENGTH, '14')
+      const message = settingsRefusal(folder, read)
+      assert.match(message, /SEED_PASSWORD is written more than once, in \.env\.local\b/)
+      assertPlainRefusal(message)
+    })
+  },
+)
+
+test(
+  "the joined last line: a pair added by really running PowerShell 7's >> and Add-Content to a file whose last line has no line break is refused",
+  { skip: HAS_PWSH ? false : 'PowerShell 7 (pwsh) is not on this PC' },
+  () => {
+    for (const how of ['>>', 'Add-Content'] as const) {
+      inTempFolder((folder) => {
+        const file = join(folder, '.env.local')
+        writeFileSync(file, `SEED_PASSWORD=${OLDER}\nSEED_PASSWORD_LENGTH=14`) // no line break at the end
+        powershellAppends('pwsh', file, how, [`SEED_PASSWORD=${NEWER}`, 'SEED_PASSWORD_LENGTH=14'])
+        assert.equal(envFileTrouble(readFileSync(file)), null, `${how}: plain UTF-8`)
+        const read = whatNodeReads(file)
+        assert.equal(read.SEED_PASSWORD, OLDER, `${how}: node kept the older password`)
+        const message = settingsRefusal(folder, read)
+        assert.match(message, /SEED_PASSWORD is written more than once, in \.env\.local\b/, how)
+        assertPlainRefusal(message)
+      })
+    }
+  },
+)
+
+test('a setting written twice in one file is refused: a second line, a commented-out line, a spaced name, a name joined after other text', () => {
+  const cases: [string, RegExp][] = [
+    [`SEED_PASSWORD=${OLDER}\nSEED_PASSWORD_LENGTH=14\nSEED_PASSWORD=${NEWER}\n`, /SEED_PASSWORD is written more than once/],
+    [`# SEED_PASSWORD=${OLDER}\nSEED_PASSWORD=${NEWER}\nSEED_PASSWORD_LENGTH=14\n`, /SEED_PASSWORD is written more than once/],
+    [`SEED_PASSWORD =${OLDER}\nSEED_PASSWORD=${NEWER}\nSEED_PASSWORD_LENGTH=14\n`, /SEED_PASSWORD is written more than once/],
+    [`OTHER_NAME=1SEED_PASSWORD=${OLDER}\nSEED_PASSWORD=${NEWER}\nSEED_PASSWORD_LENGTH=14\n`, /SEED_PASSWORD is written more than once/],
+    [`SEED_PASSWORD=${NEWER}\nSEED_PASSWORD_LENGTH=15\nSEED_PASSWORD_LENGTH=14\n`, /SEED_PASSWORD_LENGTH is written more than once/],
+  ]
+  for (const [text, expected] of cases) {
+    inTempFolder((folder) => {
+      writeFileSync(join(folder, '.env.local'), text)
+      const message = settingsRefusal(folder, whatNodeReads(join(folder, '.env.local')))
+      assert.match(message, expected)
+      assert.match(message, /in \.env\.local\b/)
+      assertPlainRefusal(message)
+    })
+  }
 })
 
-test('the order check bites: a call that moved after the helper or a pool, out of first place, or is missing is seen', () => {
-  const call = "checkEnvFiles(process.cwd(), ['.env.local', '.env'])"
+test('a setting in both files with different values is refused, and the message names both files', () => {
+  inTempFolder((folder) => {
+    writeFileSync(join(folder, '.env.local'), `SEED_PASSWORD=${NEWER}\nSEED_PASSWORD_LENGTH=14\n`)
+    writeFileSync(join(folder, '.env'), `SEED_PASSWORD=${OLDER}\nSEED_PASSWORD_LENGTH=14\n`)
+    const message = settingsRefusal(folder, whatNodeReads(join(folder, '.env.local')))
+    assert.match(message, /SEED_PASSWORD is written more than once, in \.env\.local and \.env\b/)
+    assertPlainRefusal(message)
+  })
+})
+
+test('a setting in both files with the same value is refused too', () => {
+  inTempFolder((folder) => {
+    writeFileSync(join(folder, '.env.local'), `SEED_PASSWORD=${NEWER}\nSEED_PASSWORD_LENGTH=14\n`)
+    writeFileSync(join(folder, '.env'), `SEED_PASSWORD=${NEWER}\nSEED_PASSWORD_LENGTH=14\n`)
+    const message = settingsRefusal(folder, whatNodeReads(join(folder, '.env.local')))
+    assert.match(message, /SEED_PASSWORD is written more than once, in \.env\.local and \.env\b/)
+    assertPlainRefusal(message)
+  })
+})
+
+test('the ordinary set-up passes: one file, the two lines, LF or CRLF, with other settings and comments around them, in .env.local or in .env alone', () => {
+  const around = (end: string) =>
+    [
+      '# Set SEED_PASSWORD and SEED_PASSWORD_LENGTH once each, each on its own line.',
+      'OTHER_NAME=other-word-one',
+      `SEED_PASSWORD=${NEWER}`,
+      '# the number of characters',
+      'SEED_PASSWORD_LENGTH=14',
+      'MY_SEED_PASSWORD_LENGTH_NOTE_IS_NOT_A_SETTING',
+      'LAST_NAME=silver-badger1',
+      '',
+    ].join(end)
+  for (const end of ['\n', '\r\n']) {
+    for (const name of ['.env.local', '.env']) {
+      inTempFolder((folder) => {
+        writeFileSync(join(folder, name), around(end))
+        if (name === '.env.local') writeFileSync(join(folder, '.env'), `OTHER_NAME=other-word-one${end}`)
+        const read = whatNodeReads(join(folder, name))
+        assert.deepEqual(read, { SEED_PASSWORD: NEWER, SEED_PASSWORD_LENGTH: '14' }, 'node read the two lines as written')
+        assert.doesNotThrow(() => checkEnvSettings(folder, ENV_FILES, read), `${name}, ${JSON.stringify(end)}`)
+      })
+    }
+  }
+})
+
+test("the repo's own .env.example, with the two settings filled in, passes as .env.local", () => {
+  const sample = readFileSync(new URL('../.env.example', import.meta.url), 'utf8')
+  // a checkout may hold the sample with CRLF line ends: keep whichever it has
+  const filled = sample.replace(/^SEED_PASSWORD=(\r?)$/m, `SEED_PASSWORD=${NEWER}$1`).replace(/^SEED_PASSWORD_LENGTH=(\r?)$/m, 'SEED_PASSWORD_LENGTH=14$1')
+  assert.match(filled, new RegExp(`^SEED_PASSWORD=${NEWER}\\r?$`, 'm'), 'the password was filled in')
+  assert.match(filled, /^SEED_PASSWORD_LENGTH=14\r?$/m, 'the length was filled in')
+  inTempFolder((folder) => {
+    writeFileSync(join(folder, '.env.local'), filled)
+    const read = whatNodeReads(join(folder, '.env.local'))
+    assert.deepEqual(read, { SEED_PASSWORD: NEWER, SEED_PASSWORD_LENGTH: '14' })
+    assert.doesNotThrow(() => checkEnvSettings(folder, ENV_FILES, read))
+  })
+})
+
+test('a value that is not what node read is refused: a shell setting that won, a quoted value, a setting in the file node did not read', () => {
+  inTempFolder((folder) => {
+    writeFileSync(join(folder, '.env.local'), `SEED_PASSWORD=${NEWER}\nSEED_PASSWORD_LENGTH=14\n`)
+    // the shell held another word, and the shell wins over the file
+    let message = settingsRefusal(folder, { SEED_PASSWORD: OLDER, SEED_PASSWORD_LENGTH: '14' })
+    assert.match(message, /SEED_PASSWORD in \.env\.local is not what node read/)
+    assertPlainRefusal(message)
+    // quotes: node hands over what is inside them, the line holds them too
+    writeFileSync(join(folder, '.env.local'), `SEED_PASSWORD="${NEWER}"\nSEED_PASSWORD_LENGTH=14\n`)
+    message = settingsRefusal(folder, whatNodeReads(join(folder, '.env.local')))
+    assert.match(message, /SEED_PASSWORD in \.env\.local is not what node read/)
+    assertPlainRefusal(message)
+    // the two settings split across the two files: node reads .env.local only, so the length never arrives
+    writeFileSync(join(folder, '.env.local'), `SEED_PASSWORD=${NEWER}\n`)
+    writeFileSync(join(folder, '.env'), 'SEED_PASSWORD_LENGTH=14\n')
+    message = settingsRefusal(folder, whatNodeReads(join(folder, '.env.local')))
+    assert.match(message, /SEED_PASSWORD_LENGTH in \.env is not what node read/)
+    assertPlainRefusal(message)
+  })
+})
+
+test('a setting that is not a line of its own is refused: an export line, a space before the name, a space before the =', () => {
+  for (const line of [`export SEED_PASSWORD=${NEWER}`, ` SEED_PASSWORD=${NEWER}`, `SEED_PASSWORD =${NEWER}`]) {
+    inTempFolder((folder) => {
+      writeFileSync(join(folder, '.env.local'), `${line}\nSEED_PASSWORD_LENGTH=14\n`)
+      const message = settingsRefusal(folder, whatNodeReads(join(folder, '.env.local')))
+      assert.match(message, /SEED_PASSWORD in \.env\.local is not a line of its own/, line.slice(0, 15))
+      assertPlainRefusal(message)
+    })
+  }
+})
+
+test('a missing setting is refused: in neither file, or given only in the shell', () => {
+  inTempFolder((folder) => {
+    writeFileSync(join(folder, '.env.local'), 'SEED_PASSWORD_LENGTH=14\n')
+    let message = settingsRefusal(folder, whatNodeReads(join(folder, '.env.local')))
+    assert.match(message, /SEED_PASSWORD is missing: it is in neither \.env\.local nor \.env\b/)
+    assertPlainRefusal(message)
+    message = settingsRefusal(folder, { SEED_PASSWORD: NEWER, SEED_PASSWORD_LENGTH: '14' })
+    assert.match(message, /SEED_PASSWORD is missing/)
+    assertPlainRefusal(message)
+    rmSync(join(folder, '.env.local'))
+    message = settingsRefusal(folder, { SEED_PASSWORD: NEWER, SEED_PASSWORD_LENGTH: '14' })
+    assert.match(message, /SEED_PASSWORD is missing/)
+  })
+})
+
+test('a refusal holds no word of a value: every refusal of the cases above, the same words whatever the value', () => {
+  inTempFolder((folder) => {
+    const messages: string[] = []
+    for (const word of [OLDER, NEWER]) {
+      writeFileSync(join(folder, '.env.local'), `SEED_PASSWORD=${word}\nSEED_PASSWORD_LENGTH=14\nSEED_PASSWORD=${word}\n`)
+      messages.push(settingsRefusal(folder, { SEED_PASSWORD: word, SEED_PASSWORD_LENGTH: '14' }))
+      writeFileSync(join(folder, '.env.local'), `SEED_PASSWORD=${word}\nSEED_PASSWORD_LENGTH=14\n`)
+      messages.push(settingsRefusal(folder, { SEED_PASSWORD: 'silver-badger1', SEED_PASSWORD_LENGTH: '14' }))
+    }
+    for (const message of messages) assertPlainRefusal(message)
+    assert.equal(messages[0], messages[2])
+    assert.equal(messages[1], messages[3])
+  })
+})
+
+test('a NUL byte far into a file is seen: past byte 3,000, as a Windows PowerShell 5.1 append makes it at the end of a sample-sized file', () => {
+  const head = Buffer.from('# a comment of made-up words, about as long as a line of the sample file\n'.repeat(45) + `SEED_PASSWORD=${OLDER}\nSEED_PASSWORD_LENGTH=14\n`)
+  const bytes = Buffer.concat([head, utf16le(`SEED_PASSWORD=${NEWER}\r\nSEED_PASSWORD_LENGTH=14\r\n`, false)])
+  assert.ok(bytes.indexOf(0) > 3000, 'the first NUL is past byte 3,000')
+  assert.equal(envFileTrouble(bytes), 'nul-byte')
+  inTempFolder((folder) => {
+    writeFileSync(join(folder, '.env.local'), bytes)
+    const message = settingsRefusal(folder, { SEED_PASSWORD: OLDER, SEED_PASSWORD_LENGTH: '14' })
+    assert.match(message, /\.env\.local is not saved as plain UTF-8 text/)
+    assertNoValue(message)
+  })
+})
+
+/** The code of seed.ts's main(), comments and all whitespace taken out, a trailing comma before a closing bracket dropped. */
+function mainBody(source: string): string | null {
+  const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+  const start = code.indexOf('async function main()')
+  if (start < 0) return null
+  return code
+    .slice(code.indexOf('{', start) + 1)
+    .replace(/\s+/g, '')
+    .replace(/,([}\])])/g, '$1')
+}
+
+const BYTE_CHECK = "checkEnvFiles(process.cwd(),['.env.local','.env'])"
+const SETTINGS_CHECK =
+  "checkEnvSettings(process.cwd(),['.env.local','.env'],{SEED_PASSWORD:process.env.SEED_PASSWORD,SEED_PASSWORD_LENGTH:process.env.SEED_PASSWORD_LENGTH})"
+
+/** True when main() starts with the byte check, then the settings check, both before the password helper and before any pool or connection. */
+function envChecksComeFirst(source: string): boolean {
+  const body = mainBody(source)
+  if (body === null || !body.startsWith('try{' + BYTE_CHECK)) return false
+  const settings = body.indexOf(SETTINGS_CHECK)
+  const password = body.indexOf('seedPassword(process.env)')
+  const pool = body.indexOf('newpg.Pool')
+  const required = body.indexOf('requireEnv(')
+  const connect = body.indexOf('.connect(')
+  if (settings < 0 || password < 0 || pool < 0 || required < 0) return false
+  return settings > BYTE_CHECK.length && settings < password && settings < pool && settings < required && (connect < 0 || settings < connect)
+}
+
+/** True when the two checks sit alone in main()'s first try, whose catch prints the message and ends the run with exit code 1. */
+function refusalEndsTheRun(source: string): boolean {
+  const body = mainBody(source)
+  if (body === null) return false
+  const head = 'try{' + BYTE_CHECK + SETTINGS_CHECK + '}catch('
+  if (!body.startsWith(head)) return false
+  const handler = /^(\w+)\)\{([^{}]*)\}/.exec(body.slice(head.length))
+  if (!handler) return false
+  const [, name, code] = handler
+  return code === `console.error((${name}asError).message)process.exit(1)`
+}
+
+test('seed.ts makes the byte check, then the settings check, as the first thing main does, before the password helper and before any pool or connection', () => {
+  const source = readFileSync(new URL('./seed.ts', import.meta.url), 'utf8')
+  assert.ok(source.includes('async function main()'), 'the right file was read')
+  assert.match(source, /import \{ checkEnvFiles, checkEnvSettings \} from '\.\/seedEnvFile'/)
+  assert.ok(envChecksComeFirst(source))
+})
+
+test('the order check bites: a settings check that is missing, before the byte check, after the helper or after a pool is seen', () => {
   const tail = "seedPassword(process.env)\n  new pg.Pool(requireEnv('X'))\n}"
-  assert.ok(envCheckComesFirst(`async function main() {\n  try {\n    ${call}\n  } catch (e) {}\n  ${tail}`))
-  assert.ok(!envCheckComesFirst(`async function main() {\n  seedPassword(process.env)\n  try {\n    ${call}\n  } catch (e) {}\n  new pg.Pool(requireEnv('X'))\n}`), 'after the helper')
-  assert.ok(!envCheckComesFirst(`async function main() {\n  try {\n    x()\n  } catch (e) {}\n  ${tail.replace('new pg.Pool', call + '\n  new pg.Pool')}`), 'after the helper, before the pool')
-  assert.ok(!envCheckComesFirst(`async function main() {\n  new pg.Pool(requireEnv('X'))\n  try {\n    ${call}\n  } catch (e) {}\n  seedPassword(process.env)\n}`), 'after a pool')
-  assert.ok(!envCheckComesFirst(`async function main() {\n  const a = 1\n  try {\n    ${call}\n  } catch (e) {}\n  ${tail}`), 'not the first statement')
-  assert.ok(!envCheckComesFirst(`async function main() {\n  ${tail}`), 'no call at all')
-  assert.ok(!envCheckComesFirst(`// async function main() {} in a comment\nconst a = 1`), 'no main at all')
+  const settings = "checkEnvSettings(process.cwd(), ['.env.local', '.env'], {\n    SEED_PASSWORD: process.env.SEED_PASSWORD,\n    SEED_PASSWORD_LENGTH: process.env.SEED_PASSWORD_LENGTH,\n  })"
+  const bytes = "checkEnvFiles(process.cwd(), ['.env.local', '.env'])"
+  const main = (inside: string, rest = tail) => `async function main() {\n  try {\n    ${inside}\n  } catch (e) {}\n  ${rest}`
+  assert.ok(envChecksComeFirst(main(`${bytes}\n    ${settings}`)))
+  assert.ok(!envChecksComeFirst(main(bytes)), 'no settings check')
+  assert.ok(!envChecksComeFirst(main(`${settings}\n    ${bytes}`)), 'settings check before the byte check')
+  assert.ok(!envChecksComeFirst(main(bytes, tail.replace('new pg.Pool', `${settings}\n  new pg.Pool`))), 'after the helper')
+  assert.ok(!envChecksComeFirst(main(bytes, `new pg.Pool(requireEnv('X'))\n  ${settings}\n  seedPassword(process.env)\n}`)), 'after a pool')
+  assert.ok(!envChecksComeFirst(main(`${bytes}\n    ${settings.replace('process.env.SEED_PASSWORD,', "'x',")}`)), 'not the value node read')
+  assert.ok(!envChecksComeFirst(`async function main() {\n  const a = 1\n  try {\n    ${bytes}\n    ${settings}\n  } catch (e) {}\n  ${tail}`), 'not the first statement')
+  assert.ok(!envChecksComeFirst(`// async function main() {} in a comment\nconst a = 1`), 'no main at all')
+})
+
+test("a refusal of either check ends the run: seed.ts's catch prints the message and exits with code 1", () => {
+  const source = readFileSync(new URL('./seed.ts', import.meta.url), 'utf8')
+  assert.ok(refusalEndsTheRun(source))
+})
+
+test('the end-of-run check bites: a catch without the exit, an empty catch, or the try taken away is seen', () => {
+  const settings = "checkEnvSettings(process.cwd(), ['.env.local', '.env'], {\n    SEED_PASSWORD: process.env.SEED_PASSWORD,\n    SEED_PASSWORD_LENGTH: process.env.SEED_PASSWORD_LENGTH,\n  })"
+  const bytes = "checkEnvFiles(process.cwd(), ['.env.local', '.env'])"
+  const rest = '\n  seedPassword(process.env)\n}'
+  const withCatch = (handler: string) => `async function main() {\n  try {\n    ${bytes}\n    ${settings}\n  } catch (err) {\n    ${handler}\n  }${rest}`
+  assert.ok(refusalEndsTheRun(withCatch('console.error((err as Error).message)\n    process.exit(1)')))
+  assert.ok(!refusalEndsTheRun(withCatch('console.error((err as Error).message)')), 'no exit')
+  assert.ok(!refusalEndsTheRun(withCatch('')), 'an empty catch')
+  assert.ok(!refusalEndsTheRun(withCatch('console.error((err as Error).message)\n    process.exit(0)')), 'exit code 0')
+  assert.ok(!refusalEndsTheRun(`async function main() {\n  ${bytes}\n  ${settings}${rest}`), 'no try at all')
 })

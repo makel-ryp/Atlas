@@ -11,11 +11,9 @@
  *      shortens the value before this code sees it: an unquoted # ends the value and drops the
  *      rest. What is left is often made only of allowed characters, so check 2 cannot see it; the
  *      length can. This code is handed one value and one length and cannot know where they came
- *      from. A second SEED_PASSWORD line (the lower line counts) or one set in the shell (it wins
- *      over the file) is not caught when its length matches the length line; a whole second pair
- *      lower in the file, or both settings in the shell, is not caught at any length. So the docs
- *      say: write each name once, set neither in the shell, and check that the length on the
- *      seed's last line is the one you wrote.
+ *      from, so a second line or a shell setting of the same length is not caught here. The seed
+ *      makes the env-file check of seedEnvFile.ts before this one: it stops the run unless each
+ *      setting is in the env file once, on its own line, holding the value handed here.
  *   4. It is at least MIN_LENGTH (6) characters long: the sign-in library refuses a shorter
  *      password (firebase-admin's isPassword), and it would do so only after the seed had read
  *      the first account. This is the last check, so a value of the wrong length is told so first.
