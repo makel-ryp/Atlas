@@ -100,9 +100,14 @@ server's limit is refused (`413`) and kept in `refused.jsonl`, as any refused ba
 between 1 MiB and 16 MiB goes alone and is taken, if it can be sent in time (next paragraph).
 
 **How long a post may take, and what a bay's uplink must be.** The program gives each post 10 seconds
-plus 1 second for every whole 64 KiB of its body, and never more than 55 seconds, from the first byte
-sent to the end of the answer. A small post keeps its 10 seconds; a post of 1 MiB has 26 seconds, which
-an uplink of about 0.32 Mbit/s meets. The recorded round's posts are at most about 62 KB, and a backlog
+plus 1 second for every whole 64 KiB of its body (a part of 64 KiB is not counted), and never more than 55
+seconds, from the call that sends it to the end of the answer, so the time also covers making the
+connection and, on `https`, the handshake. A post of exactly 1 MiB has 26 seconds, but one whose body is
+a byte under that has 25 (every body from 960 KiB to a byte under 1 MiB does, and a post made at the cut
+by shots of the recording's mean size is one of them). That is the worst case of any post up to the cut:
+its body alone, 1,048,575 bytes in 25 seconds, needs 0.336 Mbit/s to get through. With a margin for the
+headers, the connection and the answer, an uplink of about 0.36 Mbit/s meets every post the program
+cuts. The recorded round's posts are at most about 62 KB, and a backlog
 of 200 shots of the recording's mean size (20,064 bytes each, about 4 MB) goes out in posts of 52
 records, each a little under 1 MiB. A post that cannot finish in its time is not marked and not lost:
 the status says `server=down` (the program cannot tell a slow uplink from no connection), and the same
@@ -110,7 +115,7 @@ post is sent again under the same number after 1, 2, 4 ... at most 30 seconds. S
 the figure, nothing after that post is sent until it gets through. The cut is why that is rare: the
 body of a post that is not yet out is never above 1 MiB unless one record is. A record of more than 1
 MiB goes alone, and the hosted server itself ends a body that is not complete 30 seconds after its
-headers (`408`, which the program shows as `server=refusing-408`), so the 55 seconds are not reached
+headers (`408`, which the program shows as `down` or `server=refusing-408`, whichever of the answer and the close reaches it first), so the 55 seconds are not reached
 there: a record of 2 MiB needs an uplink of about 0.56 Mbit/s, and the largest record the server takes
 (just under 16 MiB) needs about 4.5 Mbit/s. Such a record, which never gets through, holds back the
 shots after it; nothing is lost, and it shows as `down` or `refusing-408` for as long as it lasts.

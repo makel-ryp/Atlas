@@ -58,17 +58,21 @@ async function slowUplink(targetPort: number, bytesPerSec: number): Promise<numb
 
 // ---- B1: the cut is 1 MiB and the time limit of a post grows with its body ----
 
-test('Q1. the cut is 1 MiB (1,048,576 bytes); the time limit is 10 s plus 1 s for every whole 64 KiB of body, never more than 55 s', () => {
+test('Q1. the cut is 1 MiB (1,048,576 bytes); the time limit is 10 s plus 1 s for every whole 64 KiB of body, never more than 55 s; a post just under the cut has 25 s', () => {
   assert.equal(MAX_POST_BYTES, 1_048_576);
   const limit = (collectorModule as Record<string, unknown>).postTimeoutMs as ((bytes: number) => number) | undefined;
   assert.equal(typeof limit, 'function', 'the time limit is a function of the body');
   const f = limit!;
+  const K64 = 64 * 1024;
   assert.equal(f(0), 10_000);
   assert.equal(f(1_000), 10_000, 'a small post keeps its 10 seconds');
-  assert.equal(f(64 * 1024 - 1), 10_000);
-  assert.equal(f(64 * 1024), 11_000);
-  assert.equal(f(MIB), 26_000, 'a post of 1 MiB has 26 seconds');
-  assert.equal(f(45 * 64 * 1024), 55_000, 'the ceiling is reached at 45 times 64 KiB');
+  assert.equal(f(K64 - 1), 10_000);
+  assert.equal(f(K64), 11_000);
+  assert.equal(f(100_000), 11_000, 'a post of 100 kB has 11 seconds');
+  assert.equal(f(MIB), 26_000, 'a post of exactly 1 MiB has 26 seconds');
+  assert.equal(f(MIB - 1), 25_000, 'a post just under the cut has 25 seconds (the papers give the uplink for that worst case)');
+  assert.equal(f(1_043_393), 25_000, 'the post that mean-size shots make at the cut has 25 seconds');
+  assert.equal(f(45 * K64), 55_000, 'the ceiling is reached at 45 times 64 KiB');
   assert.equal(f(16 * MIB), 55_000, 'one record over 1 MiB goes alone with up to 55 seconds');
   assert.equal(f(1_000 * MIB), 55_000);
   let last = 0;

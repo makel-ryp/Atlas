@@ -113,8 +113,10 @@ const POST_PER_64KIB_MS = 1_000;
 const POST_MOST_MS = 55_000;
 
 /**
- * How long one post may take, from the first byte sent to the last byte of the answer: 10 seconds plus 1 second for every whole 64 KiB of body, and never
- * more than 55 seconds. A post of 1 MiB has 26 seconds (an uplink of about 0.33 Mbit/s meets that); one record over 1 MiB goes alone with up to 55.
+ * How long one post may take, from the call that sends it (so it also covers the connection and, on https, the handshake) to the last byte of the answer: 10
+ * seconds plus 1 second for every whole 64 KiB of body (a part of 64 KiB is not counted), and never more than 55 seconds. A post of 1 MiB has 26 seconds, but one
+ * just under it has 25, and that is the worst case of a post up to the cut: its body alone needs 0.336 Mbit/s, so the papers say about 0.36 Mbit/s, with a margin for
+ * the headers, the connection and the answer. One record over 1 MiB goes alone with up to 55.
  */
 export function postTimeoutMs(bodyBytes: number): number {
   return Math.min(POST_MOST_MS, POST_BASE_MS + Math.floor(bodyBytes / (64 * 1024)) * POST_PER_64KIB_MS);

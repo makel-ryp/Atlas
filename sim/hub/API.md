@@ -130,7 +130,7 @@ with a fixed word that never carries anything from the request.
 bay and is made by the key command (`npm run keys -- make <bay>`, shown once). The server keeps only the
 key's SHA-256 fingerprint. The check is made on every request, before the body is read, so a key that has
 been withdrawn is refused from the next request on, with no restart. A fingerprint sent as a key is a
-wrong key. A key made by the key command never begins with `-` or `_` (keys made before that rule may). A bay's name is 1 to 32 lower-case letters, digits and hyphens; the bay is in the address.
+wrong key. A key made by the key command begins with a letter or a digit (a key made before that may begin with `-` or `_`; it is taken all the same). A bay's name is 1 to 32 lower-case letters, digits and hyphens; the bay is in the address.
 
 **The two lanes.** Every request with a key-shaped bearer is looked up in the database, whatever its lane: the
 lane only decides which cap the lookup counts against, and never lets a request in. The server keeps in memory the
@@ -149,7 +149,7 @@ or the requests of one address, but the platform** (behind its proxy every calle
 
 | Request | Answer |
 |---|---|
-| `GET /healthz` (no key) | `200 { "ok": true }` when the server's last look at its database worked, even while this server waits for the writer lock; `503 { "error": "database_unreachable" }` when it did not. The server looks every 3 seconds, and once before the server reports that it listens (the port is open during that first look, and `/healthz` answers `503` until a look has worked); a request makes no query. Any method but `GET`: `405` |
+| `GET /healthz` (no key) | `200 { "ok": true }` when the server's last look at its database worked, even while this server waits for the writer lock; `503 { "error": "database_unreachable" }` when it did not. The server looks every 3 seconds, and once before it prints `sim hub (hosted) listening on port <n>` (its first line, `hosted: listening, waiting for the writer lock`, comes before that look; the port is open during that first look, and `/healthz` answers `503` until a look has worked); a request makes no query. Any method but `GET`: `405` |
 | Any other address with no key, a wrong key, a withdrawn key, or a stored fingerprint sent as a key | `401 { "error": "unauthorized" }` with `WWW-Authenticate: Bearer`, decided before the body is read; nothing is written and nothing about the key is printed. This includes addresses that do not exist |
 | A good key, an address that is not one of the two below | `404 { "error": "not_found" }` |
 | A good key on another bay's address | `403 { "error": "wrong_bay" }`; nothing is written |
@@ -222,6 +222,10 @@ rounds 19. There is no way yet to read all bays at once.
   5 seconds for an idle connection; a post's body must be complete 30 seconds after its headers (`408`), so a
   sender needs an uplink that delivers its body in 30 seconds (the bay program also gives a post 10 seconds plus 1
   second per 64 KiB of body, at most 55: see the [collector README](../collector/README.md)).
+- A request refused before its body is read (no key, a wrong bay, too large) is answered at once, and its body is read
+  and thrown away for at most 2 seconds. A request that asked `Connection: close` is closed by the server when its
+  body has ended, or when the 2 seconds are over; a caller that sends none of its body is cut at the 2 seconds, and
+  a keep-alive connection is closed after 5 idle seconds.
 - The console shows only methods, fixed address words, status codes, bay names and counts. It never prints a
   key, a fingerprint, the database address, or anything from a record.
 - Which server starts: `npm start` runs this one only when `SIM_HUB_DATABASE_URL` is set and not empty. It

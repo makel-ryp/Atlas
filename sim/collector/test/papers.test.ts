@@ -160,7 +160,7 @@ test('P6. the papers name no real address and no machine path: only placeholders
   }
 });
 
-test('P7. round 3: the post time limit, the two lanes, the sentence on extra fields, the health check first look, the key that never begins with - or _, and the bay PC steps are in the papers as the code has them', () => {
+test('P7. round 3: the post time limit, the two lanes, the sentence on extra fields, the health check first look, the key that begins with a letter or a digit, and the bay PC steps are in the papers as the code has them', () => {
   // the post's time limit, as the code computes it
   assert.equal(postTimeoutMs(MAX_POST_BYTES), 26_000);
   assert.equal(postTimeoutMs(1_000), 10_000);
@@ -180,14 +180,6 @@ test('P7. round 3: the post time limit, the two lanes, the sentence on extra fie
     assert.ok(paper.includes('made a moment ago') && paper.includes('up to 5 seconds'), `${name}: the new key's first seconds`);
   }
   assert.ok(flat(RAILWAY).includes('A new key may be answered `busy` for a few seconds'), 'RAILWAY.md: the new key may be busy');
-  // B4
-  assert.ok(flat(RAILWAY).includes('once before the server reports that it listens'));
-  assert.ok(flat(API).includes('once before the server reports that it listens'));
-  assert.equal(flat(RAILWAY).includes('once before it starts to listen'), false);
-  assert.equal(flat(API).includes('once before it starts to listen'), false);
-  // B7
-  assert.ok(flat(RAILWAY).includes('a key made now never begins with `-` or `_`'));
-  assert.ok(flat(API).includes('never begins with `-` or `_`'));
   // B8 and B6
   assert.ok(flat(RAILWAY).includes('open that shell from the bay PC itself'));
   assert.ok(flat(RAILWAY).includes('`node -v`'));
@@ -205,4 +197,69 @@ test('P7. round 3: the post time limit, the two lanes, the sentence on extra fie
     assert.equal(paper.includes('8 MiB (8,388,608') || paper.includes('between 8 and 16 MiB') || paper.includes('past 8 MiB'), false, `${name}: no old 8 MiB cut`);
     assert.equal(paper.includes('gives up on it after 10 seconds'), false, `${name}: no old 10-second limit for every post`);
   }
+});
+
+// ---- the third review's papers (B1-r3, B3-r3, B5-r3, A3-r3): each in a test of its own ----
+
+test('P8. B1-r3: the uplink a post up to the cut needs is worked out from the code (every body size from 1 byte to the cut) and the papers give it with a margin', () => {
+  assert.equal(postTimeoutMs(MAX_POST_BYTES), 26_000);
+  assert.equal(postTimeoutMs(MAX_POST_BYTES - 1), 25_000, 'a body just under the cut has 25 seconds, the whole 64 KiB counted');
+  let worstBitsPerSecond = 0;
+  let worstBytes = 0;
+  for (let b = 1; b <= MAX_POST_BYTES; b++) {
+    const need = (b * 8) / (postTimeoutMs(b) / 1000);
+    if (need > worstBitsPerSecond) {
+      worstBitsPerSecond = need;
+      worstBytes = b;
+    }
+  }
+  assert.ok(worstBitsPerSecond > 335_000 && worstBitsPerSecond < 336_000, `the worst body up to the cut (${worstBytes} bytes) needs ${worstBitsPerSecond} bit/s for the body alone`);
+  const given = 360_000;
+  assert.ok(given >= worstBitsPerSecond * 1.05 && given <= worstBitsPerSecond * 1.15, 'the figure in the papers is the worst need with a margin of 5 to 15 percent for headers, the connection and the answer');
+  for (const [name, paper] of [['collector README', flat(COLLECTOR)], ['RAILWAY.md', flat(RAILWAY)]] as const) {
+    assert.ok(paper.includes('about 0.36 Mbit/s'), `${name}: the figure with its margin`);
+    assert.equal(/about 0\.3[0-5] Mbit\/s/.test(paper), false, `${name}: not the old figure, which was below what a post just under the cut needs`);
+    assert.ok(paper.includes('0.336 Mbit/s'), `${name}: the worst need of the body alone`);
+  }
+});
+
+test('P9. B3-r3: the papers say only that the key command makes keys that begin with a letter or a digit, so they are plain to type; no reason about setx and no instruction to withdraw a key', () => {
+  assert.ok(flat(RAILWAY).includes('the key command makes keys that begin with a letter or a digit, so they are plain to type'));
+  assert.ok(flat(API).includes('begins with a letter or a digit'));
+  for (const [name, paper] of [['RAILWAY.md', flat(RAILWAY)], ['API.md', flat(API)], ['hub README', flat(HUB)], ['collector README', flat(COLLECTOR)]] as const) {
+    assert.equal(/take a word that begins with/i.test(paper), false, `${name}: no reason about Windows commands taking a word that begins with a dash`);
+    assert.equal(paper.includes('withdraw it and make another'), false, `${name}: no instruction to withdraw a key that begins with - or _`);
+    assert.equal(/never begins with `-`/.test(paper), false, `${name}: no claim that a key never begins with - or _`);
+  }
+});
+
+test('P10. B5-r3: the program may show down or refusing-408; the time limit runs from the call; the server prints its first line before its first look at the database', () => {
+  const HOSTED = read('../../hub/src/hosted.ts');
+  // the order in the code
+  const firstLine = HOSTED.indexOf("log('hosted: listening, waiting for the writer lock')");
+  const firstLook = HOSTED.indexOf('await Promise.all([lookAtDatabase(), readLive()])');
+  assert.ok(firstLine > 0 && firstLook > firstLine, "the server's first line is printed before its first look at the database");
+  assert.ok(MAIN.includes('sim hub (hosted) listening on port ${a.port}'), 'the line the papers name after the first look');
+  for (const [name, paper] of [['RAILWAY.md', flat(RAILWAY)], ['API.md', flat(API)]] as const) {
+    assert.ok(paper.includes('once before it prints `sim hub (hosted) listening on port <n>` (its first line, `hosted: listening, waiting for the writer lock`, comes before that look'), `${name}: the first look, as the code orders it`);
+    assert.equal(paper.includes('once before the server reports that it listens'), false, `${name}: the old sentence`);
+    assert.equal(paper.includes('once before it starts to listen'), false, `${name}: and the older one`);
+  }
+  for (const [name, paper] of [['collector README', flat(COLLECTOR)], ['RAILWAY.md', flat(RAILWAY)]] as const) {
+    assert.equal(paper.includes('(the program shows `server=refusing-408`)'), false, `${name}: not always refusing-408`);
+    assert.equal(paper.includes('which the program shows as `server=refusing-408`'), false, `${name}: not always refusing-408`);
+    assert.ok(/shows(?: as)? `down` or `(?:server=)?refusing-408`/.test(paper), `${name}: down or refusing-408`);
+  }
+  // the time limit runs from the call of fetch
+  const fromTheCall = 'from the call that sends it to the end of the answer, so the time also covers making the connection and, on `https`, the handshake';
+  assert.equal(flat(COLLECTOR).includes('from the first byte sent'), false, 'collector README: the limit does not run from the first byte');
+  assert.ok(flat(COLLECTOR).includes(fromTheCall), 'collector README: from the call');
+  assert.ok(flat(RAILWAY).includes(fromTheCall), 'RAILWAY.md: from the call');
+  assert.equal(read('../src/collector.ts').includes('from the first byte sent'), false, 'collector.ts: the comment on the limit');
+  assert.ok(read('../src/collector.ts').includes('signal: AbortSignal.timeout(postTimeoutMs(Buffer.byteLength(body)))'), 'the limit is set in the call of fetch');
+});
+
+test('P11. A3-r3: the paper says a refused request that asked Connection: close is closed by the server when its body has ended or when the 2 seconds are over, and the code has the 2 seconds', () => {
+  assert.ok(flat(API).includes('A request that asked `Connection: close` is closed by the server when its body has ended, or when the 2 seconds are over'));
+  assert.ok(read('../../hub/src/hosted.ts').includes('setTimeout(() => socket.destroy(), 2000)'));
 });

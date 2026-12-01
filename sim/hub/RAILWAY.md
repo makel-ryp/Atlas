@@ -29,7 +29,7 @@ New service, from the GitHub repo, on the branch **`forge-port`** (after the car
   seen. The test database is never installed here (it has its own package, `sim/db-test`).
 - **Start command:** `npm start`. Type it in; do not rely on Railway to guess it.
 - **Health check path:** `/healthz`. It answers `200` when the server's last look at its database
-  worked (it looks every 3 seconds, and once before the server reports that it listens: the port is open
+  worked (it looks every 3 seconds, and once before it prints `sim hub (hosted) listening on port <n>` (its first line, `hosted: listening, waiting for the writer lock`, comes before that look; the port is open
   during that first look, and the check answers `503` until a look has worked) and `503` when it did
   not; it makes no database query for a request. It answers `200` even while a second copy waits for the first
   to end, which is what a redeploy needs.
@@ -99,9 +99,8 @@ npm run keys -- withdraw <bay> [<number>]
 `<bay>` is 1 to 32 lower-case letters, digits and hyphens. `make` prints the key **once**; select and
 copy it at once, and paste it into the `setx SIM_BAY_KEY` line of step 8 on the bay PC (not into a
 chat, an email, a ticket or a Railway variable). A key is 43 characters of letters, digits, `-` and `_`,
-and **a key made now never begins with `-` or `_`** (Windows' own commands, `setx` among them, take a
-word that begins with `-` as a switch and would save nothing). A key made before that rule may begin with
-one of them, about one in 32: if yours does, withdraw it and make another. The server keeps only a
+and **the key command makes keys that begin with a letter or a digit, so they are plain to type**. A key
+made before that may begin with `-` or `_`; the server takes it all the same. The server keeps only a
 fingerprint, so a lost key is withdrawn and a new one made. `list` shows bay names, key
 numbers and dates, never a key. A bay can hold two live keys, so a new key can be in use before the old
 one is withdrawn; with two, `withdraw` needs the number from `list`. A withdrawn key is refused from the
@@ -173,13 +172,17 @@ lock, and the next start replaces it and prints one line first, `sim collector: 
 data folder (process <n>) is gone; its lock was replaced`.
 
 **The uplink a bay needs.** Most posts are small (the recorded round's are at most about 62 KB). The program
-gives each post 10 seconds plus 1 second for every 64 KiB of its body, at most 55 seconds, and cuts a post
-that is not yet out at 1 MiB (or 200 records), which has 26 seconds: about 0.32 Mbit/s is enough for that.
+gives each post 10 seconds plus 1 second for every whole 64 KiB of its body (a part of 64 KiB is not counted),
+at most 55 seconds, from the call that sends it to the end of the answer, so the time also covers making the
+connection and, on `https`, the handshake. It cuts a post that is not yet out at 1 MiB (or 200 records): a
+post of exactly 1 MiB has 26 seconds, one a byte under has 25, and that is the worst case, its body alone
+needing 0.336 Mbit/s, so about 0.36 Mbit/s is enough for it, with a margin for the headers, the connection
+and the answer.
 A post that cannot finish in its time is not lost: the status says `server=down` although the server is
 up (the program cannot tell a slow uplink from no connection), and the same post is tried again after
 1, 2, 4 ... at most 30 seconds, so nothing after it is sent until it gets through. One record larger than
 1 MiB goes alone, and the server ends a body that is not complete 30 seconds after its headers (the program
-shows `server=refusing-408`): a 2 MiB record needs about 0.56 Mbit/s, and the largest record the server
+shows `down` or `server=refusing-408`, whichever of the answer and the close reaches it first): a 2 MiB record needs about 0.56 Mbit/s, and the largest record the server
 takes (just under 16 MiB) about 4.5 Mbit/s. A record that never gets through holds back the shots after
 it, and the program shows `down` or `refusing-408` for as long as that lasts; the collector README has
 the details.

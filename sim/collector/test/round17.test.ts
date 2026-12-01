@@ -337,11 +337,13 @@ test('P6. through the program with a stand-in post: records that pass 1 MiB at f
   const recs = big(120, 100, 'TW');
   r.write(JSON.stringify(recs));
   await c.tick();
-  assert.ok(bodies.length >= 2, `${bodies.length} posts`);
+  // each record is about 136 kB, so the 1 MiB cut holds 7 of them (951,635 bytes; an eighth would pass the cut): 17 full posts and one record, 18 in all
+  assert.equal(bodies.length, 18, `${bodies.length} posts`);
   assert.deepEqual(metas.map((m) => m.number), bodies.map((_, i) => i + 1));
   assert.equal(new Set(metas.map((m) => m.stream)).size, 1, 'one stream');
   for (const b of bodies) assert.ok(Buffer.byteLength(b) <= MAX_POST_BYTES);
   const counts = bodies.map((b) => (JSON.parse(b) as { records: unknown[] }).records.length);
+  assert.deepEqual(counts, [...Array(17).fill(7), 1], 'the program fills every post up to the cut');
   assert.equal(counts.reduce((s, n) => s + n, 0), 120);
   assert.equal(c.status().sent, 120);
   assert.equal(c.status().refused, 0);

@@ -1,5 +1,5 @@
 // Card 13, fix round 3, sitting B, item 8 (finding B7): the key command never makes a key that begins with `-` or `_`
-// (Windows' own commands take a word that begins with `-` as a switch, so such a key could not be set with `setx`).
+// (so that every key is plain to type; it is not needed for `setx`, which the third review found saves such values).
 // No database: makeKey is given a stand-in client that records what it was asked to store. A key made here stays in this
 // test's memory and is never printed.
 import { test } from 'node:test';

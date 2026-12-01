@@ -400,7 +400,22 @@ test('D1. the 409 line names a README heading, and that heading is there exactly
 /** Every occurrence of the whole word `kill` in a source text, however it is spelled round it (a call, an alias, a destructured name, a quoted property): one entry per occurrence, holding the line it stands on. */
 function killWords(src: string): string[] {
   const found: string[] = [];
-  for (const line of src.split(/\r?\n/)) for (const _ of line.matchAll(/\bkill\b/g)) found.push(line.trim());
+  for (const line of src.split(/\r?\n/)) for (const _ of unescaped(line).matchAll(/\bkill\b/g)) found.push(line.trim());
+  return found;
+}
+
+/** A text with its `\uXXXX`, `\u{X...}` and `\xXX` escapes read as JavaScript reads them, so `kill` is the word `kill` (B4-r3). */
+function unescaped(text: string): string {
+  return text
+    .replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (_m, h: string) => String.fromCodePoint(Math.min(0x10ffff, parseInt(h, 16))))
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_m, h: string) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/\\x([0-9a-fA-F]{2})/g, (_m, h: string) => String.fromCharCode(parseInt(h, 16)));
+}
+
+/** Every `\u` or `\x` escape in a source text: one entry per occurrence, holding the line it stands on. The bay program's sources have none, so none can hide a word. */
+function escapes(src: string): string[] {
+  const found: string[] = [];
+  for (const line of src.split(/\r?\n/)) for (const _ of line.matchAll(/\\u|\\x[0-9a-fA-F]{2}/g)) found.push(line.trim());
   return found;
 }
 
@@ -416,6 +431,16 @@ test('K1. the one whole word kill in the bay program is the look (process.kill w
   assert.equal(found.length, 1, `exactly one whole word kill in the bay program's sources: ${JSON.stringify(found)}`);
   assert.equal(found[0]![0], 'folder-lock.ts');
   assert.equal(found[0]![1], LOOK, 'and it is the look, signal 0, the whole statement alone on its line');
+  // B4-r3: no escape of any kind in the bay program's sources, and a word spelled with one is read as the word it is
+  const escaped: Array<[string, string]> = [];
+  for (const n of names) for (const line of escapes(readFileSync(new URL(n, src), 'utf8'))) escaped.push([n, line]);
+  assert.deepEqual(escaped, [], 'no \\u or \\x escape anywhere in the bay program sources');
+  const review = "process.kil\\u006c(id, 'SIGTERM');"; // the review's spelling: a unicode escape inside the name
+  assert.equal(killWords(`${LOOK}\n${review}`).length, 2, "the review's spelling is counted as the word kill");
+  assert.equal(escapes(review).length, 1, 'and the escape itself is found');
+  assert.equal(killWords("process.ki\\x6cl(id, 'SIGTERM');").length, 1, 'a hex escape is read too');
+  assert.equal(killWords("process.kil\\u{6c}(id, 'SIGTERM');").length, 1, 'and a braced unicode escape');
+  assert.equal(escapes('const s = "a\\nb";').length, 0, 'a newline escape is not one of them');
   // the check bites: each of these, added beside the look, makes two
   assert.equal(killWords(LOOK).length, 1);
   const beside: Array<[string, string]> = [
