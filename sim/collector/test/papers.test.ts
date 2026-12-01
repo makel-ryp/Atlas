@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createCollector, CollectorError, checkBay, MAX_POST_BYTES, type PostFn } from '../src/collector.js';
+import { createCollector, CollectorError, checkBay, MAX_POST_BYTES, postTimeoutMs, type PostFn } from '../src/collector.js';
 import { takeFolderLock } from '../src/folder-lock.js';
 import { createHosted, HOSTED_MAX_BODY_BYTES } from '../../hub/src/hosted.js';
 import { MAX_BODY_BYTES } from '../../hub/src/server.js';
@@ -104,9 +104,9 @@ test('P3. the two refused starts of main.ts stand word for word in RAILWAY.md, t
   assert.ok(MAIN.includes('`sim hub listening on http://${a.host}:${a.port} (this PC only, no sign-in)`'), 'main.ts prints that line for the hub of one PC');
 });
 
-test('P4. the numbers in the papers are the code\'s: the 8 MiB cut, the 200 records, the hosted limit, the hub limit, the health look and the timeouts', () => {
-  assert.equal(MAX_POST_BYTES, 8388608);
-  assert.ok(flat(COLLECTOR).includes('at most 200 records and at most 8 MiB (8,388,608 bytes) of body'), 'papers.test.ts line 109');
+test('P4. the numbers in the papers are the code\'s: the 1 MiB cut, the 200 records, the hosted limit, the hub limit, the health look and the timeouts', () => {
+  assert.equal(MAX_POST_BYTES, 1048576);
+  assert.ok(flat(COLLECTOR).includes('at most 200 records and at most 1 MiB (1,048,576 bytes) of body'), 'papers.test.ts line 109');
   assert.match(readFileSync(new URL('../src/collector.ts', import.meta.url), 'utf8'), /const BATCH_RECORDS = 200;/);
   assert.equal(HOSTED_MAX_BODY_BYTES, 16777216);
   assert.ok(flat(API).includes('16 MiB (16,777,216 bytes)'), 'papers.test.ts line 112');
@@ -121,7 +121,8 @@ test('P4. the numbers in the papers are the code\'s: the 8 MiB cut, the 200 reco
   assert.equal(l.keepAliveTimeoutMs, 5000);
   assert.ok(flat(API).includes('10 seconds for a request\'s headers, 60 seconds for a whole request, 5 seconds for an idle connection'), 'papers.test.ts line 122');
   assert.ok(flat(HUB).includes('10 s for headers, 60 s for a whole request and 5 s for an idle connection'), 'papers.test.ts line 123');
-  assert.ok(flat(HUB).includes('at most 4 key checks run at once'), 'papers.test.ts line 124');
+  assert.deepEqual(hosted.lanes(), { main: 4, small: 2 });
+  assert.ok(flat(HUB).includes('takes one of 4 slots of the main lane') && flat(HUB).includes('one of 2 slots of a small lane'), 'papers.test.ts line 124');
   assert.ok(flat(API).includes('every 3 seconds'), 'papers.test.ts line 125');
   assert.ok(flat(RAILWAY).includes('every 3 seconds'), 'papers.test.ts line 126');
 });
@@ -156,5 +157,52 @@ test('P6. the papers name no real address and no machine path: only placeholders
     }
     assert.equal(/[A-Za-z]:\\/.test(paper), false, `${name}: no drive-letter path`);
     assert.equal(/\bTESTKEY|(?=[A-Za-z0-9_-]*[0-9])(?=[A-Za-z0-9_-]*[A-Z])[A-Za-z0-9_-]{40,}/.test(paper), false, `${name}: no key-like text`);
+  }
+});
+
+test('P7. round 3: the post time limit, the two lanes, the sentence on extra fields, the health check first look, the key that never begins with - or _, and the bay PC steps are in the papers as the code has them', () => {
+  // the post's time limit, as the code computes it
+  assert.equal(postTimeoutMs(MAX_POST_BYTES), 26_000);
+  assert.equal(postTimeoutMs(1_000), 10_000);
+  assert.equal(postTimeoutMs(1_000_000_000), 55_000);
+  for (const [name, paper] of [['collector README', flat(COLLECTOR)], ['RAILWAY.md', flat(RAILWAY)]] as const) {
+    assert.ok(paper.includes('10 seconds plus 1 second for every'), `${name}: the time limit's rule`);
+    assert.ok(paper.includes('55 seconds'), `${name}: the ceiling`);
+    assert.ok(paper.includes('26 seconds'), `${name}: a post of 1 MiB`);
+    assert.ok(paper.includes('server=down'), `${name}: what the program shows`);
+    assert.ok(paper.includes('refusing-408'), `${name}: and when the server ends a slow body`);
+  }
+  // the lanes, A6's sentence, and that nothing limits connections but the platform
+  const extra = "whoever holds a bay's key can store any JSON inside a record, up to the post limit, as often as it posts; it is kept, and it is never given to a reader";
+  for (const [name, paper] of [['API.md', flat(API)], ['hub README', flat(HUB)]] as const) {
+    assert.ok(paper.toLowerCase().includes(extra.toLowerCase()), `${name}: the sentence on extra fields`);
+    assert.ok(paper.includes('Nothing limits the number of connections, or the requests of one address, but the platform'), `${name}: no limit on connections`);
+    assert.ok(paper.includes('made a moment ago') && paper.includes('up to 5 seconds'), `${name}: the new key's first seconds`);
+  }
+  assert.ok(flat(RAILWAY).includes('A new key may be answered `busy` for a few seconds'), 'RAILWAY.md: the new key may be busy');
+  // B4
+  assert.ok(flat(RAILWAY).includes('once before the server reports that it listens'));
+  assert.ok(flat(API).includes('once before the server reports that it listens'));
+  assert.equal(flat(RAILWAY).includes('once before it starts to listen'), false);
+  assert.equal(flat(API).includes('once before it starts to listen'), false);
+  // B7
+  assert.ok(flat(RAILWAY).includes('a key made now never begins with `-` or `_`'));
+  assert.ok(flat(API).includes('never begins with `-` or `_`'));
+  // B8 and B6
+  assert.ok(flat(RAILWAY).includes('open that shell from the bay PC itself'));
+  assert.ok(flat(RAILWAY).includes('`node -v`'));
+  assert.ok(flat(RAILWAY).includes('git clone'));
+  assert.ok(flat(RAILWAY).includes('After the PC restarts, start the program again by hand'));
+  assert.ok(flat(RAILWAY).includes('sim collector: the copy that held this data folder (process <n>) is gone; its lock was replaced'));
+  // the line the paper quotes is the one the code prints
+  const lock = readFileSync(new URL('../src/folder-lock.ts', import.meta.url), 'utf8');
+  assert.ok(lock.includes('sim collector: the copy that held this data folder (process ${holder}) is gone; its lock was replaced'));
+  // the race of two starters, as the README says it
+  assert.ok(flat(COLLECTOR).includes('exactly one takes the folder'));
+  assert.ok(flat(COLLECTOR).includes('looked at for 2 seconds before it is called abandoned'));
+  // no paper still says the old cut or the old limit
+  for (const [name, paper] of [['collector README', flat(COLLECTOR)], ['RAILWAY.md', flat(RAILWAY)], ['hub README', flat(HUB)], ['API.md', flat(API)]] as const) {
+    assert.equal(paper.includes('8 MiB (8,388,608') || paper.includes('between 8 and 16 MiB') || paper.includes('past 8 MiB'), false, `${name}: no old 8 MiB cut`);
+    assert.equal(paper.includes('gives up on it after 10 seconds'), false, `${name}: no old 10-second limit for every post`);
   }
 });

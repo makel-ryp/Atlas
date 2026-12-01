@@ -93,11 +93,27 @@ the server is never followed (nothing, and no key, goes to the address it names)
 own answer counts as sent: a `200` whose body carries the four counts adding up to the batch, and
 no more than 64 KiB of an answer is read.
 
-A post holds at most 200 records and at most 8 MiB (8,388,608 bytes) of body, counted on the text as
+A post holds at most 200 records and at most 1 MiB (1,048,576 bytes) of body, counted on the text as
 it is sent, and always at least one record: a batch is cut before the record that would take it over
 either limit. The hosted server takes a post of up to 16 MiB. One record that is by itself over the
 server's limit is refused (`413`) and kept in `refused.jsonl`, as any refused batch is; one record
-between 8 and 16 MiB goes alone and is taken.
+between 1 MiB and 16 MiB goes alone and is taken, if it can be sent in time (next paragraph).
+
+**How long a post may take, and what a bay's uplink must be.** The program gives each post 10 seconds
+plus 1 second for every whole 64 KiB of its body, and never more than 55 seconds, from the first byte
+sent to the end of the answer. A small post keeps its 10 seconds; a post of 1 MiB has 26 seconds, which
+an uplink of about 0.32 Mbit/s meets. The recorded round's posts are at most about 62 KB, and a backlog
+of 200 shots of the recording's mean size (20,064 bytes each, about 4 MB) goes out in posts of 52
+records, each a little under 1 MiB. A post that cannot finish in its time is not marked and not lost:
+the status says `server=down` (the program cannot tell a slow uplink from no connection), and the same
+post is sent again under the same number after 1, 2, 4 ... at most 30 seconds. So on an uplink below
+the figure, nothing after that post is sent until it gets through. The cut is why that is rare: the
+body of a post that is not yet out is never above 1 MiB unless one record is. A record of more than 1
+MiB goes alone, and the hosted server itself ends a body that is not complete 30 seconds after its
+headers (`408`, which the program shows as `server=refusing-408`), so the 55 seconds are not reached
+there: a record of 2 MiB needs an uplink of about 0.56 Mbit/s, and the largest record the server takes
+(just under 16 MiB) needs about 4.5 Mbit/s. Such a record, which never gets through, holds back the
+shots after it; nothing is lost, and it shows as `down` or `refusing-408` for as long as it lasts.
 
 ### What the post number does
 
@@ -107,8 +123,8 @@ the post now being sent, and how many waiting records it covers, are written to 
 the post is sent. So a post that reached the server but whose answer was never marked (a crash, a
 power cut) is sent again as it was: the same records under the same number, and the server answers
 it again and adds nothing, even if more shots have been queued since (they follow in the next post).
-A post already out is sent again with exactly its own count of records, whatever the 8 MiB cut would
-now say.
+A post already out is sent again with exactly its own count of records, whatever the 1 MiB cut would
+now say (so a post that went out under an older, larger cut is sent again as it was).
 
 **Against the hosted server** the number is checked, per bay. It takes only the next number of the
 stream it knows, the same number again with the same records, or post 1 of a stream it has never
@@ -127,7 +143,7 @@ The status word `server=` says why:
 | Word | Meaning |
 |---|---|
 | `up` | answered well |
-| `down` | no answer (a refused connection, a timeout) |
+| `down` | no answer (a refused connection, or no answer in the post's time: 10 seconds plus 1 second for every 64 KiB of body, at most 55) |
 | `answer-pending` | the program's own gate refused to send, because an earlier send was still unanswered; nothing left this PC |
 | `redirect` | a 3xx; never followed |
 | `unexpected` | a `200` that is not the server's answer, or an answer longer than the program reads |
@@ -167,8 +183,9 @@ that cannot be used for the server set now is caught earlier still, at start: se
 
 ## One post at a time, and one copy of the program
 
-The program sends one post at a time. It waits for the server's answer, or gives up on it after 10
-seconds, before it sends the next one. This is the rule the hub's [API.md](../hub/API.md) sets for
+The program sends one post at a time. It waits for the server's answer, or gives up on it when the
+post's time is over (10 seconds for a small one; see "How long a post may take" above), before it sends
+the next one. This is the rule the hub's [API.md](../hub/API.md) sets for
 every sender, and the reason is that the hub keeps, of two overlapping posts that hold the same shot,
 the one whose body finished last: with two posts in flight an older copy of a shot could be put over
 a newer one. The program's own sender refuses a second post while one is unanswered (the refused post
@@ -191,9 +208,20 @@ a wait).
   behind by a copy that was killed at that moment refuses the start with a line that begins
   `collector.lock.takeover is empty, cannot be read, or is not text this program wrote` (or
   `collector.lock.takeover was left by a copy that was killed while it replaced a lock`) and says: if no
-  copy of the program is running, move that file out of the data folder and start again. While another
-  copy really is replacing the lock, the start is told `Another copy of this program is starting on this
-  data folder ... try again in a moment`, which is only that.
+  copy of the program is running, move that file out of the data folder and start again. A takeover
+  file that is still empty is looked at for 2 seconds before it is called abandoned (a starter makes it
+  and writes it at once, but on a slow disk, a network folder or one a scanner is reading that can take
+  a few hundred milliseconds; a copy that was really killed at that moment leaves it empty for good, and
+  costs the person who meets it the 2 seconds).
+- Two copies started together on a data folder whose lock is a leftover: exactly one takes the folder.
+  The other is told one of two lines: `Another copy of this program (process <n>) holds this data
+  folder, so this one did not start and changed nothing` ... (the other has finished replacing the
+  lock) or `Another copy of this program is starting on this data folder ... try again in a moment`
+  (it is still at work). On Windows a read or a rename that the other starter holds off for a moment
+  fails with `EPERM` or `EBUSY`; the program takes that as the other starter at work, tries again a few
+  times, and only then says to try again in a moment. It never sends such a start to check the folder
+  set by `SIM_COLLECTOR_DATA`, which is right. A start that really cannot make or write its files gets
+  the line `The data folder cannot be locked (<code>); check the folder set by SIM_COLLECTOR_DATA.`
 - The lock covers a data folder, not the GSPro file. Two copies each with **its own** data folder are
   not stopped by it, and each posts every shot. Against the hosted server the second stream's first
   post replaces the first's as the one the server knows, and the first copy is refused with a `409` at

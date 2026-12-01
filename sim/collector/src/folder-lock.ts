@@ -43,9 +43,18 @@ function readText(path: string): string | undefined {
   }
 }
 
-/** A starter makes the takeover file and then writes it, so a file that looks empty may be one being written: it is looked at a few times, with a short wait between, before it is judged. */
-const TAKEOVER_LOOKS = 4;
-const TAKEOVER_WAIT_MS = 50;
+/**
+ * A starter makes the takeover file and then writes it, so a file that looks empty may be one being written: it is looked at 21 times, 100 ms apart (2 seconds
+ * in all), before it is judged abandoned. Why 2 seconds: the write follows the create at once, but on a slow disk, a network folder or one a virus scanner is
+ * reading it can take a few hundred milliseconds (a delay of 300 ms was seen to be longer than the 150 ms this used to wait); a copy that really was killed at that
+ * moment leaves the file empty for good, and costs the person who meets it 2 seconds before the plain message.
+ */
+const TAKEOVER_LOOKS = 21;
+const TAKEOVER_WAIT_MS = 100;
+/** The most times a start goes round: a lock that was just let go, another starter replacing a lock, or a file another starter holds open (see OtherStarterAtWork). */
+const MOST_ATTEMPTS = 8;
+/** The wait before another try when a file was held open by another starter. */
+const BUSY_WAIT_MS = 25;
 
 /** Waits by looking at the clock: this runs only when a takeover file looks empty, a few times at most, and not once on a normal start. */
 function pause(ms: number): void {
@@ -55,13 +64,38 @@ function pause(ms: number): void {
   }
 }
 
-/** What the takeover file holds: the text of a lock (its match), 'gone' when it is not there any more, or 'unclear' when it is empty, cannot be read or holds anything else, however long it is looked at. */
-function lookAtTakeover(path: string): RegExpExecArray | 'gone' | 'unclear' {
+/** Windows refuses a read or a rename with EPERM or EBUSY while another process has the file open in a way that does not allow it: another starter is at work, not a fault of the folder. */
+function isBusy(e: unknown): boolean {
+  const c = codeOf(e);
+  return c === 'EPERM' || c === 'EBUSY';
+}
+
+/** Thrown by the reads and the rename inside the replacing of a lock when the file is held by another starter at that moment: the start tries again, and after a few tries says to try again in a moment. */
+class OtherStarterAtWork extends Error {}
+
+/** Reads a file of the data folder while a lock is being replaced: a read that EPERM or EBUSY refuses is another starter at work. */
+function readWhileOthersWork(path: string): string | undefined {
+  try {
+    return readText(path);
+  } catch (e) {
+    if (isBusy(e)) throw new OtherStarterAtWork();
+    throw e;
+  }
+}
+
+/**
+ * What the takeover file holds: the text of a lock (its match), 'gone' when it is not there any more, 'busy' when another starter holds it so that it cannot be read
+ * on the last look, or 'unclear' when it is empty, cannot be read for any other reason or holds anything else, however long it is looked at.
+ */
+function lookAtTakeover(path: string): RegExpExecArray | 'gone' | 'busy' | 'unclear' {
+  let lastWasBusy = false;
   for (let look = 0; look < TAKEOVER_LOOKS; look++) {
     let text: string | undefined;
+    lastWasBusy = false;
     try {
       text = readText(path);
-    } catch {
+    } catch (e) {
+      lastWasBusy = isBusy(e);
       text = ''; // cannot be read
     }
     if (text === undefined) return 'gone';
@@ -69,7 +103,7 @@ function lookAtTakeover(path: string): RegExpExecArray | 'gone' | 'unclear' {
     if (m !== null) return m;
     if (look + 1 < TAKEOVER_LOOKS) pause(TAKEOVER_WAIT_MS);
   }
-  return 'unclear';
+  return lastWasBusy ? 'busy' : 'unclear';
 }
 
 function dropFile(path: string): void {
@@ -77,6 +111,19 @@ function dropFile(path: string): void {
     unlinkSync(path);
   } catch {
     // already gone
+  }
+}
+
+/** Removes `path` when it still holds exactly `text` (this copy's own); a read that another starter holds off is tried again a few times. */
+function dropIfMine(path: string, text: string): void {
+  for (let i = 0; i < 5; i++) {
+    try {
+      if (readText(path) === text) dropFile(path);
+      return;
+    } catch (e) {
+      if (!isBusy(e)) return;
+      pause(BUSY_WAIT_MS);
+    }
   }
 }
 
@@ -130,7 +177,7 @@ function take(dir: string, say: (line: string) => void): FolderLock {
       }
     },
   };
-  for (let attempt = 0; attempt < 5; attempt++) {
+  for (let attempt = 0; attempt < MOST_ATTEMPTS; attempt++) {
     try {
       makeNew(path, mine);
       heldTokens.add(token);
@@ -138,52 +185,66 @@ function take(dir: string, say: (line: string) => void): FolderLock {
     } catch (e) {
       if (codeOf(e) !== 'EEXIST') throw e;
     }
-    const seen = readText(path);
-    if (seen === undefined) continue; // let go of just now: start again
-    const m = CONTENT.exec(seen);
-    if (m === null) throw refuse('collector.lock is not a lock this program wrote. If no copy of the program is running, move that file out of the data folder and start again.');
-    const holder = Number(m[1]);
-    const leftover = holder === process.pid && !heldTokens.has(m[2] as string);
-    if (!leftover && isAlive(holder)) {
-      throw refuse(
-        `Another copy of this program (process ${holder}) holds this data folder, so this one did not start and changed nothing. Close the other copy, or give this one its own folder with SIM_COLLECTOR_DATA. If the PC was restarted, ${holder} may be another program: stop nothing, make sure no copy of this program is running, move collector.lock out of the data folder and start again.`,
-      );
-    }
-    // The holder is gone. Replace the lock, under the takeover file.
-    const takeover = join(dir, TAKEOVER_NAME);
     try {
-      makeNew(takeover, mine);
+      const seen = readWhileOthersWork(path);
+      if (seen === undefined) continue; // let go of just now: start again
+      const m = CONTENT.exec(seen);
+      if (m === null) throw refuse('collector.lock is not a lock this program wrote. If no copy of the program is running, move that file out of the data folder and start again.');
+      const holder = Number(m[1]);
+      const leftover = holder === process.pid && !heldTokens.has(m[2] as string);
+      if (!leftover && isAlive(holder)) {
+        throw refuse(
+          `Another copy of this program (process ${holder}) holds this data folder, so this one did not start and changed nothing. Close the other copy, or give this one its own folder with SIM_COLLECTOR_DATA. If the PC was restarted, ${holder} may be another program: stop nothing, make sure no copy of this program is running, move collector.lock out of the data folder and start again.`,
+        );
+      }
+      // The holder is gone. Replace the lock, under the takeover file.
+      const takeover = join(dir, TAKEOVER_NAME);
+      try {
+        makeNew(takeover, mine);
+      } catch (e) {
+        if (codeOf(e) !== 'EEXIST') throw e;
+        const other = lookAtTakeover(takeover);
+        if (other === 'busy') throw new OtherStarterAtWork();
+        if (other === 'unclear') {
+          throw refuse('collector.lock.takeover is empty, cannot be read, or is not text this program wrote: a copy was probably killed while it replaced a lock. If no copy of the program is running, move that file out of the data folder and start again.');
+        }
+        if (other !== 'gone' && Number(other[1]) !== process.pid && !isAlive(Number(other[1]))) {
+          throw refuse('collector.lock.takeover was left by a copy that was killed while it replaced a lock. If no copy of the program is running, move that file out of the data folder and start again.');
+        }
+        continue; // another starter is replacing it right now: look again
+      }
+      let replaced = false;
+      try {
+        if (readWhileOthersWork(path) === seen) {
+          // renamed over the lock, so that there is no moment with no file
+          const next = join(dir, `${FOLDER_LOCK_NAME}.new-${token}`);
+          makeNew(next, mine);
+          try {
+            renameSync(next, path);
+          } catch (e) {
+            dropFile(next);
+            // Windows refuses the rename while another starter has the lock open to read it
+            if (isBusy(e)) throw new OtherStarterAtWork();
+            throw e;
+          }
+          replaced = true;
+        }
+      } finally {
+        dropIfMine(takeover, mine);
+      }
+      if (replaced) {
+        heldTokens.add(token);
+        say(
+          leftover
+            ? "sim collector: the data folder's lock named this very process and no copy here holds it: a leftover of an earlier run; its lock was replaced"
+            : `sim collector: the copy that held this data folder (process ${holder}) is gone; its lock was replaced`,
+        );
+        return held;
+      }
     } catch (e) {
-      if (codeOf(e) !== 'EEXIST') throw e;
-      const other = lookAtTakeover(takeover);
-      if (other === 'unclear') {
-        throw refuse('collector.lock.takeover is empty, cannot be read, or is not text this program wrote: a copy was probably killed while it replaced a lock. If no copy of the program is running, move that file out of the data folder and start again.');
-      }
-      if (other !== 'gone' && Number(other[1]) !== process.pid && !isAlive(Number(other[1]))) {
-        throw refuse('collector.lock.takeover was left by a copy that was killed while it replaced a lock. If no copy of the program is running, move that file out of the data folder and start again.');
-      }
-      continue; // another starter is replacing it right now: look again
-    }
-    let replaced = false;
-    try {
-      if (readText(path) === seen) {
-        // renamed over the lock, so that there is no moment with no file
-        const next = join(dir, `${FOLDER_LOCK_NAME}.new-${token}`);
-        makeNew(next, mine);
-        renameSync(next, path);
-        replaced = true;
-      }
-    } finally {
-      if (readText(takeover) === mine) dropFile(takeover);
-    }
-    if (replaced) {
-      heldTokens.add(token);
-      say(
-        leftover
-          ? "sim collector: the data folder's lock named this very process and no copy here holds it: a leftover of an earlier run; its lock was replaced"
-          : `sim collector: the copy that held this data folder (process ${holder}) is gone; its lock was replaced`,
-      );
-      return held;
+      if (!(e instanceof OtherStarterAtWork)) throw e;
+      // another starter holds a file open at this moment (EPERM or EBUSY): wait a little, a little differently for each process, and look again
+      pause(BUSY_WAIT_MS + (process.pid % 7) * 7);
     }
   }
   throw refuse('Another copy of this program is starting on this data folder (the SIM_COLLECTOR_DATA setting); try again in a moment.');

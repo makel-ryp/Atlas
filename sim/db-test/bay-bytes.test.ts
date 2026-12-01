@@ -100,7 +100,7 @@ async function storedPosts(c: Awaited<ReturnType<typeof admin>>): Promise<Array<
   return rows.map((r) => ({ post: Number(r.post), chars: Number(r.chars) }));
 }
 
-test('B1. 200 records of about 100 KB (20 MB, over the server\'s 16 MiB) are sent as posts of at most 8 MiB with consecutive numbers: nothing is refused and the server holds exactly what the library says', { timeout: 600_000 }, async () => {
+test('B1. 200 records of about 100 KB (20 MB, over the server\'s 16 MiB) are sent as posts of at most 1 MiB with consecutive numbers: nothing is refused and the server holds exactly what the library says', { timeout: 600_000 }, async () => {
   await withDatabase(async (db) => {
     const c = await admin(db);
     const run = await startHosted(db);
@@ -192,7 +192,7 @@ test('B2. the post reaches the server, the mark fails, more shots arrive, the pr
   });
 });
 
-test('B3. one record over 8 MiB and under 16 MiB goes alone and is taken; one over 16 MiB is refused (413), kept in the refused file, and the number is not used up', { timeout: 600_000 }, async () => {
+test('B3. one record over 1 MiB and under 16 MiB goes alone and is taken; one over 16 MiB is refused (413), kept in the refused file, and the number is not used up', { timeout: 600_000 }, async () => {
   await withDatabase(async (db) => {
     const c = await admin(db);
     const run = await startHosted(db);
@@ -215,7 +215,7 @@ test('B3. one record over 8 MiB and under 16 MiB goes alone and is taken; one ov
       assert.equal(prog.status().refused, 1);
       const posts = await storedPosts(c);
       assert.deepEqual(posts.map((p) => p.post), [1, 2, 3, 4], 'the refusal used no number: the last small record is post 4');
-      assert.ok(posts[1]!.chars + 12 > MAX_POST_BYTES, 'post 2 is the one record over 8 MiB, alone');
+      assert.ok(posts[1]!.chars + 12 > MAX_POST_BYTES, 'post 2 is the one record over 1 MiB, alone');
       const refused = readFileSync(join(b.data, 'refused.jsonl'), 'utf8').split('\n').filter((l) => l !== '');
       assert.equal(refused.length, 1);
       const line = JSON.parse(refused[0]!) as { status: number; records: Array<{ ShotID: string }> };

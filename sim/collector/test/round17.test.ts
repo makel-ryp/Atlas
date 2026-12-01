@@ -11,7 +11,7 @@ import { CollectorError, Outbox, SENT_NAME } from '../src/outbox.js';
 import { createFiles } from '../src/files.js';
 import { takeFolderLock } from '../src/folder-lock.js';
 import { startProgram } from '../src/program.js';
-import { copies, manualTimer, removeTemps, closeAll, rig, rigs, runCopies, spyFiles, synth, tempDir, type Rig } from './helpers.js';
+import { copies, manualTimer, removeTemps, closeAll, rig, rigs, runCopies, spyFiles, synth, synthSmall, tempDir, type Rig } from './helpers.js';
 
 afterEach(async () => {
   rigs.length = 0;
@@ -23,7 +23,7 @@ after(removeTemps);
 const KEY = 'TESTKEYTESTKEYTESTKEYTESTKEYTESTKEYTESTKEY';
 const A = 'http://127.0.0.1:5101';
 const B = 'http://127.0.0.1:5102';
-const MAX_POST_BYTES = 8 * 1024 * 1024;
+const MAX_POST_BYTES = 1024 * 1024;
 
 const okPost: PostFn = async (_u, body) => {
   const n = (JSON.parse(body) as { records: unknown[] }).records.length;
@@ -268,11 +268,11 @@ function freshOutbox(): { ob: Outbox; dir: string; reopen: () => Outbox } {
   return { ob: open(), dir, reopen: open };
 }
 
-test('P1. the limit is 8 MiB of body and the batch of 200 is unchanged', () => {
+test('P1. the limit is 1 MiB of body and the batch of 200 is unchanged', () => {
   assert.equal((collectorModule as Record<string, unknown>).MAX_POST_BYTES, MAX_POST_BYTES);
 });
 
-test('P2. a batch stops before the record that would take the body past 8 MiB, by the bytes of the body as it will be sent; below the limit the count of 200 still rules', () => {
+test('P2. a batch stops before the record that would take the body past 1 MiB, by the bytes of the body as it will be sent; below the limit the count of 200 still rules', () => {
   const { ob } = freshOutbox();
   const recs = big(150, 100);
   ob.queue(recs);
@@ -283,7 +283,7 @@ test('P2. a batch stops before the record that would take the body past 8 MiB, b
   assert.deepEqual(first, recs.slice(0, first.length), 'the first records, in order');
   // small records: the count of 200 rules, as before
   const small = freshOutbox();
-  small.ob.queue(synth(450, 'SM'));
+  small.ob.queue(synthSmall(450, 'SM'));
   assert.equal(small.ob.batch(200, MAX_POST_BYTES).length, 200);
 });
 
@@ -291,7 +291,7 @@ test('P3. a post always holds at least one record: one record over the limit goe
   const { ob } = freshOutbox();
   const recs = [...big(1, 9_000, 'HG'), ...big(2, 100, 'SM')];
   ob.queue(recs);
-  assert.equal(bodyBytes(recs.slice(0, 1)) > MAX_POST_BYTES, true, 'the record is over 8 MiB');
+  assert.equal(bodyBytes(recs.slice(0, 1)) > MAX_POST_BYTES, true, 'the record is over 1 MiB');
   assert.deepEqual(ob.batch(200, MAX_POST_BYTES), recs.slice(0, 1));
   const tiny = freshOutbox();
   tiny.ob.queue(big(3, 100, 'TN'));
@@ -321,7 +321,7 @@ test('P5. a post that is already out (its count is on the disk) is sent again wi
   assert.equal(small.reopen().batch(200, MAX_POST_BYTES).length, 50, 'and a count below the cut is sent as it was');
 });
 
-test('P6. through the program with a stand-in post: records that pass 8 MiB at fewer than 200 are sent as two posts with consecutive numbers, none refused', async () => {
+test('P6. through the program with a stand-in post: records that pass 1 MiB at fewer than 200 are cut into posts of at most 1 MiB with consecutive numbers, none refused', async () => {
   const r = rig(A);
   const bodies: string[] = [];
   const metas: PostMeta[] = [];
@@ -337,12 +337,12 @@ test('P6. through the program with a stand-in post: records that pass 8 MiB at f
   const recs = big(120, 100, 'TW');
   r.write(JSON.stringify(recs));
   await c.tick();
-  assert.equal(bodies.length, 2, 'two posts');
-  assert.deepEqual(metas.map((m) => m.number), [1, 2]);
-  assert.equal(metas[0]!.stream, metas[1]!.stream);
+  assert.ok(bodies.length >= 2, `${bodies.length} posts`);
+  assert.deepEqual(metas.map((m) => m.number), bodies.map((_, i) => i + 1));
+  assert.equal(new Set(metas.map((m) => m.stream)).size, 1, 'one stream');
   for (const b of bodies) assert.ok(Buffer.byteLength(b) <= MAX_POST_BYTES);
   const counts = bodies.map((b) => (JSON.parse(b) as { records: unknown[] }).records.length);
-  assert.equal(counts[0]! + counts[1]!, 120);
+  assert.equal(counts.reduce((s, n) => s + n, 0), 120);
   assert.equal(c.status().sent, 120);
   assert.equal(c.status().refused, 0);
   assert.equal(c.status().pending, 0);

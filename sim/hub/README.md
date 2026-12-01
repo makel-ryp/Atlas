@@ -41,15 +41,25 @@ With neither set, the hub above starts as it always did.
   starts it again and it reads the truth back.
 - **What grows, and what is limited.** Every post is kept for ever: the table of posts and the server's memory
   (one book per bay, read back in full at every start) grow with every post, and nothing trims them yet. A post
-  may hold at most 16 MiB (the hub of one PC keeps its 32 MB): the bay program cuts a post at 200 records or 8 MiB
-  of body, whichever comes first, and always sends at least one record, so a post is at most 8 MiB unless one
-  record alone is larger (the largest record in the recording is 62,082 bytes). A single record between 8 and
+  may hold at most 16 MiB (the hub of one PC keeps its 32 MB): the bay program cuts a post at 200 records or 1 MiB
+  of body, whichever comes first, and always sends at least one record, so a post is at most 1 MiB unless one
+  record alone is larger (the largest record in the recording is 62,082 bytes). A single record between 1 MiB and
   16 MiB goes alone and is taken; one over the limit is refused with a `413` and the bay program keeps it in its
   refused file. What is stored is the post's `records` array and nothing beside it (a field a record carries
-  beyond the ones the library names stays with that record). `/healthz` is answered from what the server last saw of its
-  database (looked at every 3 seconds), never with a query per request; at most 4 key checks run at once, and
-  above that the answer is `503 busy`; the server's own timeouts are 10 s for headers, 60 s for a whole request
-  and 5 s for an idle connection.
+  beyond the ones the library names stays with that record: whoever holds a bay's key can store any JSON inside a
+  record, up to the post limit, as often as it posts; it is kept, and it is never given to a reader). `/healthz` is
+  answered from what the server last saw of its database (looked at every 3 seconds), never with a query per
+  request. **Key checks run in two lanes**: every request's key is looked up in the database, whatever its lane, and
+  a key the server knows as live (it reads their fingerprints from the database at start and every 5 seconds, and
+  adds each one a lookup finds) takes one of 4 slots of the main lane; any other key-shaped key (a wrong one, a
+  withdrawn one, or one made a moment ago and not yet known) takes one of 2 slots of a small lane of its own. A
+  lane that is full answers `503 busy` at once and nothing waits, so a caller with no key can fill the small lane
+  and cannot keep a real bay's lookups from being served. The cost: a key made a moment ago is unknown for up to 5
+  seconds (until the next read of the fingerprints, or its first good lookup), so it goes through the small lane
+  until then, and while a flood of wrong keys has that lane full it may be answered `503 busy` for those seconds
+  (the bay program keeps its post and tries again). **Nothing limits the number of connections, or the requests of
+  one address, but the platform** (behind its proxy every caller has the proxy's address). The server's own
+  timeouts are 10 s for headers, 60 s for a whole request and 5 s for an idle connection.
 - **Port.** It listens on `PORT` (default 8080) on all IPv4 interfaces (`0.0.0.0`). It does not listen on
   IPv6. If a platform's private network reaches services over IPv6 only, that needs a change here.
 - **Console.** Methods, fixed address words, status codes, bay names and counts. Never a key, a

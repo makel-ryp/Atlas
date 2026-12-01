@@ -102,9 +102,23 @@ export const BROKEN_AFTER_MS = 10_000;
 export const MAX_RETRY_MS = 30_000;
 const FIRST_RETRY_MS = 1_000;
 const BATCH_RECORDS = 200;
-/** A post holds at most this many bytes of body, and always at least one record. The hosted server takes 16 MiB; this leaves it room, so that a batch of large records is cut into posts it takes instead of being refused whole. */
-export const MAX_POST_BYTES = 8 * 1024 * 1024;
-const POST_TIMEOUT_MS = 10_000;
+/**
+ * A post not yet out holds at most this many bytes of body, and always at least one record. The hosted server takes 16 MiB; a bay's uplink may be slow, and a
+ * body that cannot be sent inside its time limit is tried again for ever, so the cut keeps a post to a size a slow uplink can finish (see postTimeoutMs).
+ */
+export const MAX_POST_BYTES = 1024 * 1024;
+const POST_BASE_MS = 10_000;
+const POST_PER_64KIB_MS = 1_000;
+/** The hosted server ends a request at 60 seconds; a post is never given more than this. */
+const POST_MOST_MS = 55_000;
+
+/**
+ * How long one post may take, from the first byte sent to the last byte of the answer: 10 seconds plus 1 second for every whole 64 KiB of body, and never
+ * more than 55 seconds. A post of 1 MiB has 26 seconds (an uplink of about 0.33 Mbit/s meets that); one record over 1 MiB goes alone with up to 55.
+ */
+export function postTimeoutMs(bodyBytes: number): number {
+  return Math.min(POST_MOST_MS, POST_BASE_MS + Math.floor(bodyBytes / (64 * 1024)) * POST_PER_64KIB_MS);
+}
 /** The most of an answer the sender reads. The hub's own answer is about 60 bytes. */
 export const MAX_ANSWER_BYTES = 64 * 1024;
 const BAY_RE = /^[a-z0-9-]{1,32}$/;
@@ -161,7 +175,7 @@ export async function defaultPost(url: string, body: string, meta?: PostMeta, ke
     body,
     // A redirect is never followed: the batch (and the key) go to the checked address and nowhere else.
     redirect: 'manual',
-    signal: AbortSignal.timeout(POST_TIMEOUT_MS),
+    signal: AbortSignal.timeout(postTimeoutMs(Buffer.byteLength(body))),
   });
   const ra = res.headers.get('retry-after');
   const read = await readLimited(res);

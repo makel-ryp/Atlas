@@ -130,13 +130,26 @@ with a fixed word that never carries anything from the request.
 bay and is made by the key command (`npm run keys -- make <bay>`, shown once). The server keeps only the
 key's SHA-256 fingerprint. The check is made on every request, before the body is read, so a key that has
 been withdrawn is refused from the next request on, with no restart. A fingerprint sent as a key is a
-wrong key. A bay's name is 1 to 32 lower-case letters, digits and hyphens; the bay is in the address.
+wrong key. A key made by the key command never begins with `-` or `_` (keys made before that rule may). A bay's name is 1 to 32 lower-case letters, digits and hyphens; the bay is in the address.
+
+**The two lanes.** Every request with a key-shaped bearer is looked up in the database, whatever its lane: the
+lane only decides which cap the lookup counts against, and never lets a request in. The server keeps in memory the
+fingerprints (never a key) of the keys that are live: read from the database at start, again every 5 seconds, added
+to by every lookup that succeeds and taken out by a lookup that finds none. A key whose fingerprint is in that set
+has 4 lookups at once (the main lane); any other key-shaped key (wrong, withdrawn, or made a moment ago and not
+yet known) has 2 (the small lane). A request whose lane is full is answered `503 { "error": "busy" }` with
+`Retry-After: 1` at once. So a caller with no key can only fill the small lane, and a real bay's requests are
+still served; a withdrawn key is refused (`401`) from its next request on, though its fingerprint is in the set
+until that lookup. The cost: a key made a moment ago is unknown for up to 5 seconds (until the next read, or its
+first good lookup), so it goes through the small lane until then, and while a flood of wrong keys has that lane
+full it may be answered `503 busy` for those seconds; send it again. **Nothing limits the number of connections,
+or the requests of one address, but the platform** (behind its proxy every caller has the proxy's address).
 
 ## The table
 
 | Request | Answer |
 |---|---|
-| `GET /healthz` (no key) | `200 { "ok": true }` when the server's last look at its database worked, even while this server waits for the writer lock; `503 { "error": "database_unreachable" }` when it did not. The server looks every 3 seconds, and once before it starts to listen; a request makes no query. Any method but `GET`: `405` |
+| `GET /healthz` (no key) | `200 { "ok": true }` when the server's last look at its database worked, even while this server waits for the writer lock; `503 { "error": "database_unreachable" }` when it did not. The server looks every 3 seconds, and once before the server reports that it listens (the port is open during that first look, and `/healthz` answers `503` until a look has worked); a request makes no query. Any method but `GET`: `405` |
 | Any other address with no key, a wrong key, a withdrawn key, or a stored fingerprint sent as a key | `401 { "error": "unauthorized" }` with `WWW-Authenticate: Bearer`, decided before the body is read; nothing is written and nothing about the key is printed. This includes addresses that do not exist |
 | A good key, an address that is not one of the two below | `404 { "error": "not_found" }` |
 | A good key on another bay's address | `403 { "error": "wrong_bay" }`; nothing is written |
@@ -148,7 +161,7 @@ wrong key. A bay's name is 1 to 32 lower-case letters, digits and hyphens; the b
 | A body over 16 MiB (16,777,216 bytes) | `413 { "error": "too_large" }`; nothing is written. A body not complete 30 seconds after the headers: `408 { "error": "body_timeout" }` |
 | A post that is not `application/json` | `415 { "error": "unsupported_media_type" }` |
 | `GET /v1/bays/<bay>/rounds` with that bay's key | `200` with that bay's rounds, in the shape `GET /v0/rounds` has: `{ "rounds": [...], "rangeShots": n, "issues": [...] }` (empty lists for a bay with no posts) |
-| A post or a read while the server waits for the writer lock or is reading its posts back; a key check the server could not make; four key checks already running (nothing waits: the fifth is answered at once); four posts already being read | `503 { "error": "busy" }` with `Retry-After: 1`; nothing is written. Send it again after a second |
+| A post or a read while the server waits for the writer lock or is reading its posts back; a key check the server could not make; the key's lane already full (see "The two lanes" below; nothing waits: the next is answered at once); four posts already being read | `503 { "error": "busy" }` with `Retry-After: 1`; nothing is written. Send it again after a second |
 | The server cannot stand behind its answers (a commit failed or its outcome is not known, or the writer connection was lost) | `503 { "error": "unavailable" }` to everything but `/healthz`, and the process ends about 100 ms later; the platform starts it again and it reads the truth back from the database. No read ever shows a post that is not committed |
 | Anything unexpected | `500 { "error": "internal" }`; the cause is not given |
 
@@ -185,7 +198,8 @@ score. The sender's side of this is in the [collector README](../collector/READM
 A `400` or `413` does not use up a number. A `200` is sent only after the post and the bay's state are
 committed in one transaction. What is stored is the post's `records` array as text, and nothing else of the
 body (a field beside `records` is not kept; a field inside a record that the library does not name is kept
-with the record). A restart reads back exactly what was ingested: the scores after a restart are the scores
+with the record: whoever holds a bay's key can store any JSON inside a record, up to the post limit, as often as it
+posts; it is kept, and it is never given to a reader). A restart reads back exactly what was ingested: the scores after a restart are the scores
 before it, byte for byte. Every post is kept for ever and the server reads all of them back at every start:
 the table and the server's memory grow with every post, and nothing trims them yet.
 
@@ -205,7 +219,9 @@ rounds 19. There is no way yet to read all bays at once.
   server does not expect this stream and number: nothing sent again will help until the sender starts a new
   stream. `503` means try again.
 - Time limits, set by the server itself: 10 seconds for a request's headers, 60 seconds for a whole request,
-  5 seconds for an idle connection; a post's body must be complete 30 seconds after its headers (`408`).
+  5 seconds for an idle connection; a post's body must be complete 30 seconds after its headers (`408`), so a
+  sender needs an uplink that delivers its body in 30 seconds (the bay program also gives a post 10 seconds plus 1
+  second per 64 KiB of body, at most 55: see the [collector README](../collector/README.md)).
 - The console shows only methods, fixed address words, status codes, bay names and counts. It never prints a
   key, a fingerprint, the database address, or anything from a record.
 - Which server starts: `npm start` runs this one only when `SIM_HUB_DATABASE_URL` is set and not empty. It

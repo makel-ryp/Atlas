@@ -9,7 +9,7 @@ import { checkHubUrl, createCollector, type Collector, type CollectorEvent, type
 import { CollectorError, Outbox, SENT_NAME } from '../src/outbox.js';
 import { createFiles, type Files } from '../src/files.js';
 import { startProgram } from '../src/program.js';
-import { closeAll, heldPost, manualTimer, rig, rigs, removeTemps, standIns, synth, tempDir } from './helpers.js';
+import { closeAll, heldPost, manualTimer, rig, rigs, removeTemps, standIns, synth, synthSmall, tempDir } from './helpers.js';
 
 afterEach(async () => {
   rigs.length = 0;
@@ -106,7 +106,7 @@ test('S2. a 400 or a 413 goes to the refused file and does not use up the number
     const held = heldPost();
     const c = createCollector({ gsproFile: r.gspro, dataDir: r.data, hubUrl: r.hubUrl, now: r.now, timer: manualTimer(), post: held.post });
     try {
-      r.write(JSON.stringify(synth(250)));
+      r.write(JSON.stringify(synthSmall(250)));
       const pass = c.tick();
       await until(() => held.calls.length === 1);
       held.calls[0]!.release({ status: refusal, body: { error: 'refused' } });

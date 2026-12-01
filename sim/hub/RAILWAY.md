@@ -29,8 +29,9 @@ New service, from the GitHub repo, on the branch **`forge-port`** (after the car
   seen. The test database is never installed here (it has its own package, `sim/db-test`).
 - **Start command:** `npm start`. Type it in; do not rely on Railway to guess it.
 - **Health check path:** `/healthz`. It answers `200` when the server's last look at its database
-  worked (it looks every 3 seconds, and once before it starts to listen) and `503` when it did not; it
-  makes no database query for a request. It answers `200` even while a second copy waits for the first
+  worked (it looks every 3 seconds, and once before the server reports that it listens: the port is open
+  during that first look, and the check answers `503` until a look has worked) and `503` when it did
+  not; it makes no database query for a request. It answers `200` even while a second copy waits for the first
   to end, which is what a redeploy needs.
 - **The config file path:** leave it empty. The repository's root has a settings file for another
   service (see step 9).
@@ -83,7 +84,11 @@ Deploy it (**Deploy Latest Commit**). Then look at, in this order:
 A key is made by a command that reads `SIM_HUB_DATABASE_URL`. Run it inside the running service, where
 that variable is set and the database is private: open a shell in the service (Railway's command-line
 tool has `railway ssh` for that; again from its docs, not seen), then, in the folder that holds
-the service's `package.json`:
+the service's `package.json`. **The simplest way for the key to reach the bay PC is to open that shell
+from the bay PC itself** (install Railway's command-line tool on the bay PC and sign in there): the key
+is then shown on that PC, copied there and pasted into the `setx` line of step 8, and typed nowhere.
+If the shell is opened on another PC, carry the key by a way that keeps no copy of it, and never by chat,
+email or a ticket.
 
 ```
 npm run keys -- make <bay>
@@ -93,8 +98,11 @@ npm run keys -- withdraw <bay> [<number>]
 
 `<bay>` is 1 to 32 lower-case letters, digits and hyphens. `make` prints the key **once**; select and
 copy it at once, and paste it into the `setx SIM_BAY_KEY` line of step 8 on the bay PC (not into a
-chat, an email, a ticket or a Railway variable). The server keeps only a fingerprint, so a lost key is
-withdrawn and a new one made. `list` shows bay names, key
+chat, an email, a ticket or a Railway variable). A key is 43 characters of letters, digits, `-` and `_`,
+and **a key made now never begins with `-` or `_`** (Windows' own commands, `setx` among them, take a
+word that begins with `-` as a switch and would save nothing). A key made before that rule may begin with
+one of them, about one in 32: if yours does, withdraw it and make another. The server keeps only a
+fingerprint, so a lost key is withdrawn and a new one made. `list` shows bay names, key
 numbers and dates, never a key. A bay can hold two live keys, so a new key can be in use before the old
 one is withdrawn; with two, `withdraw` needs the number from `list`. A withdrawn key is refused from the
 next request on, with no restart.
@@ -104,9 +112,11 @@ next request on, with no restart.
 Everything here is typed on the bay PC, in a **Command Prompt** (not PowerShell), as the Windows user
 who runs GSPro. Nothing here has been run on a bay PC; the first time is yours.
 
-**What must be on the PC.** Node 22.12 or later, and a copy of this repository in a folder of your
-choice (this page calls it `<the copy>`; `cd /d <the copy>` takes a Command Prompt there). In `<the copy>`, once,
-and again after the copy is updated:
+**What must be on the PC.** Node 22.12 or later (`node -v` in a Command Prompt shows the version; it must
+say `v22.12` or a later number), and a copy of this repository in a folder of your choice (this page
+calls it `<the copy>`; `cd /d <the copy>` takes a Command Prompt there). The repository is private, so the
+copy comes either from `git clone` signed in as yourself, or from the repository's page, signed in, as a
+downloaded zip that you unpack. In `<the copy>`, once, and again after the copy is updated:
 
 ```
 npm ci
@@ -156,8 +166,27 @@ the name of the round file it watches, and then one line of counts and states wh
 example `copies=12 queued=9 sent=9 refused=0 pending=0 server=up file=ok`. Leave that window open while
 GSPro runs; Ctrl+C stops it. Play a hole: the counts move and `server=up` stays.
 
-If it does not start, it prints one line, `sim collector did not start: ` and the reason, and ends. Two
-of the reasons are about the data folder (the line also says to stop the program and move the data
+**After the PC restarts, start the program again by hand** (the same line, in a new Command Prompt, in
+`<the copy>`): the four settings survive a restart, the program does not start itself. Ctrl+C lets go of
+its data folder's lock; a program that was ended in any other way (a closed window, a restart) leaves the
+lock, and the next start replaces it and prints one line first, `sim collector: the copy that held this
+data folder (process <n>) is gone; its lock was replaced`.
+
+**The uplink a bay needs.** Most posts are small (the recorded round's are at most about 62 KB). The program
+gives each post 10 seconds plus 1 second for every 64 KiB of its body, at most 55 seconds, and cuts a post
+that is not yet out at 1 MiB (or 200 records), which has 26 seconds: about 0.32 Mbit/s is enough for that.
+A post that cannot finish in its time is not lost: the status says `server=down` although the server is
+up (the program cannot tell a slow uplink from no connection), and the same post is tried again after
+1, 2, 4 ... at most 30 seconds, so nothing after it is sent until it gets through. One record larger than
+1 MiB goes alone, and the server ends a body that is not complete 30 seconds after its headers (the program
+shows `server=refusing-408`): a 2 MiB record needs about 0.56 Mbit/s, and the largest record the server
+takes (just under 16 MiB) about 4.5 Mbit/s. A record that never gets through holds back the shots after
+it, and the program shows `down` or `refusing-408` for as long as that lasts; the collector README has
+the details.
+
+If it does not start, it prints a line, `sim collector did not start: ` and the reason, and ends (that
+can be the second line: after a program that was ended by force, the line about its lock being replaced
+comes first). Two of the reasons are about the data folder (the line also says to stop the program and move the data
 folder aside; here that means: choose another new folder name in the last `setx` line, open a new window
 and start again):
 
@@ -177,6 +206,11 @@ a good one it prints the status number and one plain line, nothing of the answer
 or the address: `401` is the key not accepted, `403` the key is for another bay, `503` the server is
 busy or not ready, a `3xx` a redirect (never followed), and a line that says no answer came when
 nothing was reachable.
+
+**A new key may be answered `busy` for a few seconds.** The server tells a key it already knows from any
+other: a key made a moment ago is unknown to it for up to 5 seconds, and unknown keys share a small lane of
+2 lookups. If the server is at that moment under a flood of wrong keys, the new key's first requests may be
+answered `503 busy` (the program shows `server=busy` and tries again by itself); it clears in seconds.
 
 **What the three status words in the program's lines mean** (the others are in the collector README):
 

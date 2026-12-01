@@ -224,12 +224,6 @@ export class Outbox {
       }
       index++;
     });
-    let dropped = false;
-    if (res.tornBytes > 0) {
-      // A crash cut the last line short. It was never counted; drop it so the next append starts on a new line.
-      this.files.keepPrefix(OUTBOX_NAME, res.validBytes);
-      dropped = true;
-    }
     this.bytes = res.validBytes;
     if (sentText === undefined && res.validBytes + res.tornBytes > 0) {
       // An outbox with no record of what was sent: the outbox is never made before `sent.json` (see `queue`), so this folder is one the merged
@@ -250,6 +244,13 @@ export class Outbox {
     this.savedGen = this.state.gen;
     if (this.state.cursor > index || this.state.covers > this.waiting.length) {
       throw new CollectorError(`The outbox file is shorter than the record of what was sent. ${ASIDE}`);
+    }
+    // Every refusal above leaves the folder as it was, a torn last line included: the cut comes last. A crash cut the last line short; it was never
+    // counted, so it is dropped now, and the next append starts on a new line.
+    let dropped = false;
+    if (res.tornBytes > 0) {
+      this.files.keepPrefix(OUTBOX_NAME, res.validBytes);
+      dropped = true;
     }
     return { droppedLine: dropped };
   }
