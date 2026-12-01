@@ -8,7 +8,7 @@ import { createServer, type Server } from 'node:http';
 import { createCollector, defaultPost, checkHubUrl, statusLine, type Collector, type PostFn, type PostMeta, type PostResult } from '../src/collector.js';
 import { createFiles, type Files } from '../src/files.js';
 import {
-  SRC, counted, hubs, overlapLog, OVERLAP_MESSAGE, reportOverlaps, standIns, tempDir, removeTemps, startHub, closeAll, rounds, assertKnownAnswer, rig, rigs, sumAnswers, spyFiles, standIn, synth, sleep, until, manualTimer, heldPost,
+  SRC, counted, hubs, overlapLog, OVERLAP_MESSAGE, reportOverlaps, standIns, tempDir, removeTemps, startHub, closeAll, rounds, assertKnownAnswer, rig, rigs, sumAnswers, spyFiles, standIn, synth, synthSmall, sleep, until, manualTimer, heldPost,
 } from './helpers.js';
 
 afterEach(async () => {
@@ -62,7 +62,7 @@ test('A1. 450 records, three batches, the timer\'s handler fired 60 times while 
   const held = heldPost();
   const c = r.make({ post: held.post, timer });
   try {
-    r.write(JSON.stringify(synth(450)));
+    r.write(JSON.stringify(synthSmall(450)));
     c.start();
     timer.fire();
     let fires = 1;
@@ -123,7 +123,7 @@ test('A2. the same through defaultPost and a real socket: a hub that holds each 
   const timer = manualTimer();
   const c: Collector = createCollector({ gsproFile: r.gspro, dataDir: r.data, hubUrl: url, timer, post: counted(defaultPost) }); // its own defaultPost, counted
   try {
-    r.write(JSON.stringify(synth(450)));
+    r.write(JSON.stringify(synthSmall(450)));
     c.start();
     let fires = 0;
     const end = Date.now() + 8000;
@@ -302,7 +302,7 @@ test('A5. stop() called while a post is held and not awaited, then start() and t
   const held = heldPost();
   const c = r.make({ post: held.post, timer });
   try {
-    r.write(JSON.stringify(synth(450)));
+    r.write(JSON.stringify(synthSmall(450)));
     c.start();
     timer.fire();
     await until(() => held.calls.length === 1, 'the first post started');
@@ -564,7 +564,7 @@ for (const refusal of [400, 413] as const) {
     const held = heldPost();
     const c = r.make({ post: held.post, timer });
     try {
-      r.write(JSON.stringify(synth(250)));
+      r.write(JSON.stringify(synthSmall(250)));
       c.start();
       timer.fire();
       await until(() => held.calls.length === 1, 'the first post started');
@@ -1561,7 +1561,7 @@ const EXPECTED_LINKS = {
   "tick": "if (running) return running; running = pass().finally(() => { running = undefined; }); return running;",
   "postStatement": "res = await post(`${base}${shotsPath}`, JSON.stringify({ records: batch }), meta);",
   "passCallsFlush": "const sendOk = await flushStage();",
-  "fetchStatement": "const res = await fetch(url, { method: 'POST', headers, body, redirect: 'manual', signal: AbortSignal.timeout(POST_TIMEOUT_MS), });",
+  "fetchStatement": "const res = await fetch(url, { method: 'POST', headers, body, redirect: 'manual', signal: AbortSignal.timeout(postTimeoutMs(Buffer.byteLength(body))), });",
   "timerStatement": "handle = timer.setInterval(() => { tick().catch((e: unknown) => { if (e instanceof CollectorError) options.onError?.(e); }); }, pollMs);",
   "startProgramBody": "const gsproFile = env.SIM_GSPRO_FILE || defaultGsproFile(env); const hubUrl = env.SIM_HUB_URL || 'http://127.0.0.1:5077'; const dataDir = env.SIM_COLLECTOR_DATA || join(dirname(fileURLToPath(import.meta.url)), '..', '.data'); const bay = env.SIM_BAY; const bayKey = env.SIM_BAY_KEY; let announced = false; let lock: FolderLock | undefined; try { const collector = createCollector({ gsproFile, dataDir, hubUrl, bay, bayKey, onStatus: (s) => { if (announced) io.log(statusLine(s)); }, onEvent: (e) => { if (e === 'not-found') io.log(watchingLine(gsproFile)); else if (e === 'folder-refused') io.log(FOLDER_REFUSED_LINE); else io.log('sim collector: one unfinished line at the end of the outbox was dropped'); }, onError: (e) => { lock?.release(); io.error(`sim collector stopped: ${e.message}`); io.exit(1); }, ...overrides, }); lock = takeFolderLock(overrides.dataDir ?? dataDir, (line) => io.log(line)); collector.start(); announced = true; io.log(bayKey?.trim() ? `sim collector started: reads the GSPro round file, never writes it, sends to the server as bay ${bay}` : 'sim collector started: reads the GSPro round file, never writes it, sends to this PC only'); io.log(watchingLine(gsproFile)); io.log(statusLine(collector.status())); return { ...collector, stop: async () => { await collector.stop(); lock?.release(); } }; } catch (e) { lock?.release(); if (e instanceof CollectorError) { io.error(`sim collector did not start: ${e.message}`); } else { const code = (e as { code?: unknown } | null)?.code; const name = e instanceof Error ? e.name : 'Error'; io.error(`sim collector did not start: ${name}${typeof code === 'string' ? ` ${code}` : ''}`); } io.exit(1); return undefined; }",
   "mainTs": "import { startProgram } from './program.js'; const collector = startProgram(process.env, { log: (l) => console.log(l), error: (l) => console.error(l), exit: (n) => process.exit(n), }); if (collector) { for (const sig of ['SIGINT', 'SIGTERM'] as const) { process.on(sig, () => void collector.stop().then(() => process.exit(0))); } }"

@@ -288,6 +288,14 @@ export function synth(n: number, prefix = 'PH'): any[] {
   return out;
 }
 
+/**
+ * The same made-up shots as `synth`, with the two large objects of a recorded shot (35 KB of its 36 KB) cut down to a filler: a made-up shot is about 4.5 KB, so that 200 of them are
+ * a post under the bay program's cut of 1 MiB (round 3, B1). For the tests that send 450 and count 200 to a post.
+ */
+export function synthSmall(n: number, prefix = 'PH'): any[] {
+  return synth(n, prefix).map((x) => ({ ...x, GhostData: {}, activeShot: { filler: 'x'.repeat(3_500) } }));
+}
+
 // ---- round 3: one post in flight ----
 
 import type { Timer } from '../src/collector.js';

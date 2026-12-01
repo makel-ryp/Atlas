@@ -6,7 +6,7 @@ import { createCollector, defaultPost, statusLine, type PostResult } from '../sr
 import { createFiles } from '../src/files.js';
 import { defaultGsproFile, startProgram } from '../src/program.js';
 import {
-  SRC, copies, tempDir, removeTemps, startHub, closeAll, rounds, assertKnownAnswer, rig, rigs, runCopies, sumAnswers, outboxLines, spyFiles, standIn, synth,
+  SRC, copies, tempDir, removeTemps, startHub, closeAll, rounds, assertKnownAnswer, rig, rigs, runCopies, sumAnswers, outboxLines, spyFiles, standIn, synth, synthSmall,
 } from './helpers.js';
 import { readdirSync } from 'node:fs';
 
@@ -536,7 +536,7 @@ test('I2. more than one batch waiting (450 records after a hub outage): all sent
   await first.hub.close();
   const r = rig(first.url);
   const c = r.make();
-  r.write(JSON.stringify(synth(450)));
+  r.write(JSON.stringify(synthSmall(450)));
   r.advance(31_000);
   await c.tick();
   assert.equal(c.status().pending, 450);
