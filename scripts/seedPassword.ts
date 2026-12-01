@@ -90,11 +90,14 @@ export function seedPassword(env: Record<string, string | undefined>): string {
     )
   }
   if (arrived < MIN_LENGTH) {
+    // The sign-in service holds no password this short, so this is never the current one: the
+    // reader is sent to the owner for it, never told to make one up (only the owner changes it).
     throw new Error(
       `SEED_PASSWORD must be at least ${MIN_LENGTH} characters long: the sign-in service accepts ` +
-        'no shorter password. Choose a longer one, put its length in SEED_PASSWORD_LENGTH, and run ' +
-        'the seed again. The value is not shown here. Nothing was changed. The owner gives out ' +
-        'the value.',
+        'no shorter password, so this is not the current demo password. Ask the owner for the ' +
+        'current password and write it, with its length in SEED_PASSWORD_LENGTH, in the env file; ' +
+        'do not make up another, since only the owner changes the password. The value is not ' +
+        'shown here. Nothing was changed.',
     )
   }
   return value
