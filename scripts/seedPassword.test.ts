@@ -2,8 +2,12 @@
 // (the same as: node --import tsx/esm --test scripts/seedPassword.test.ts)
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { seedPassword, seedDoneLine, ALLOWED_MARKS } from './seedPassword'
+import { checkEnvFiles, envFileTrouble } from './seedEnvFile'
 
 const LETTERS_AND_DIGITS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
 
@@ -341,6 +345,12 @@ test('exactly two names are read from the environment: SEED_PASSWORD and SEED_PA
         if (typeof name === 'string') read.add(name)
         return target[name as string]
       },
+      // a listing of what the helper is handed (Object.keys, entries, a for-in) is a read too: a
+      // fallback "to any setting whose name ends in _PW" lists it only when SEED_PASSWORD is missing
+      ownKeys(target) {
+        read.add('<<enumerated>>')
+        return Reflect.ownKeys(target)
+      },
     })
     try {
       seedPassword(spy2)
@@ -438,4 +448,182 @@ test('the source check bites: it sees each kind of reach, and ignores a comment'
     assert.deepEqual(reachesOutside(line), [label], label)
   }
   assert.deepEqual(reachesOutside('// process is not read here\n/* require, import */\nconst a = 1'), [])
+})
+
+// ── The env file the seed is started with: plain UTF-8 text, or the seed stops ─────────────────
+// The files in these tests have made-up names and made-up words and live in a temporary folder,
+// outside the repo, that each test removes. Node's env-file reader skips the NUL-filled lines that
+// Windows PowerShell's > and >> write, so a setting written there never arrives.
+
+const UTF8_BOM = [0xef, 0xbb, 0xbf]
+const UTF16LE_BOM = [0xff, 0xfe]
+const UTF16BE_BOM = [0xfe, 0xff]
+
+function utf16le(text: string, withBom: boolean): Buffer {
+  const body = Buffer.from(text, 'utf16le')
+  return withBom ? Buffer.concat([Buffer.from(UTF16LE_BOM), body]) : body
+}
+
+/** Runs body with a fresh temporary folder, and removes the folder whatever happens. */
+function inTempFolder(body: (folder: string) => void): void {
+  const folder = mkdtempSync(join(tmpdir(), 'seedenvtest-'))
+  try {
+    body(folder)
+  } finally {
+    rmSync(folder, { recursive: true, force: true })
+  }
+}
+
+test('plain UTF-8 text is not trouble: with LF line ends, with CRLF, with no final newline, empty, and with other characters', () => {
+  assert.equal(envFileTrouble(Buffer.from('A_NAME=made-up-word\nB_NAME=other-word\n')), null)
+  assert.equal(envFileTrouble(Buffer.from('A_NAME=made-up-word\r\nB_NAME=other-word\r\n')), null)
+  assert.equal(envFileTrouble(Buffer.from('A_NAME=made-up-word')), null)
+  assert.equal(envFileTrouble(Buffer.from('')), null)
+  assert.equal(envFileTrouble(Buffer.from('# café über \u{1F600}\nA_NAME=made-up-word\n', 'utf8')), null)
+})
+
+test('a UTF-8 byte-order mark at the start is trouble, and so is either UTF-16 one', () => {
+  assert.equal(envFileTrouble(Buffer.concat([Buffer.from(UTF8_BOM), Buffer.from('A_NAME=made-up-word\n')])), 'byte-order-mark')
+  assert.equal(envFileTrouble(Buffer.concat([Buffer.from(UTF16LE_BOM), Buffer.from('A_NAME=x')])), 'byte-order-mark')
+  assert.equal(envFileTrouble(Buffer.concat([Buffer.from(UTF16BE_BOM), Buffer.from('A_NAME=x')])), 'byte-order-mark')
+  // only the start counts: the same three bytes lower down are not a mark
+  assert.equal(envFileTrouble(Buffer.concat([Buffer.from('A_NAME=x\n'), Buffer.from(UTF8_BOM)])), null)
+})
+
+test('a file written whole in UTF-16 is trouble, with its mark or without it', () => {
+  assert.equal(envFileTrouble(utf16le('A_NAME=made-up-word\r\n', true)), 'byte-order-mark')
+  assert.equal(envFileTrouble(utf16le('A_NAME=made-up-word\r\n', false)), 'nul-byte')
+})
+
+test('a UTF-8 file with UTF-16 lines added below is trouble: a NUL byte anywhere', () => {
+  const older = Buffer.from('OLDER_NAME=orange-penguin\r\n')
+  assert.equal(envFileTrouble(Buffer.concat([older, utf16le('NEWER_NAME=purple-giraffe\r\n', false)])), 'nul-byte')
+  assert.equal(envFileTrouble(Buffer.concat([older, utf16le('NEWER_NAME=purple-giraffe\r\n', true)])), 'nul-byte')
+  assert.equal(envFileTrouble(Buffer.from([0x41, 0x3d, 0x62, 0x00])), 'nul-byte')
+})
+
+test(
+  "the look's own case, made by really running Windows PowerShell's >> on a UTF-8 file, is refused by checkEnvFiles",
+  { skip: process.platform === 'win32' ? false : 'Windows PowerShell exists only on Windows; the same bytes are built by hand in the test above' },
+  () => {
+    inTempFolder((folder) => {
+      const file = join(folder, 'appended.envtest')
+      writeFileSync(file, 'OLDER_NAME=orange-penguin\r\nOLDER_LENGTH=14\r\n', 'utf8')
+      const ran = spawnSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', "'NEWER_NAME=purple-giraffe' >> $env:ENVTEST_FILE"],
+        { env: { ...process.env, ENVTEST_FILE: file }, windowsHide: true, encoding: 'utf8' },
+      )
+      assert.equal(ran.status, 0, 'Windows PowerShell ran the append')
+      const bytes = readFileSync(file)
+      assert.ok(bytes.includes(0), 'the appended lines were written with NUL bytes')
+      assert.equal(envFileTrouble(bytes), 'nul-byte')
+      assert.throws(() => checkEnvFiles(folder, ['appended.envtest']), /appended\.envtest/)
+    })
+  },
+)
+
+test('a missing file is not trouble, and neither is a folder with none of the files', () => {
+  inTempFolder((folder) => {
+    assert.doesNotThrow(() => checkEnvFiles(folder, ['first.envtest', 'second.envtest']))
+    assert.doesNotThrow(() => checkEnvFiles(folder, []))
+    writeFileSync(join(folder, 'second.envtest'), 'A_NAME=made-up-word\r\n')
+    assert.doesNotThrow(() => checkEnvFiles(folder, ['first.envtest', 'second.envtest']))
+  })
+})
+
+test('the message names the file and the way out, holds no word of its content, no path of the folder, and no byte of the file', () => {
+  inTempFolder((folder) => {
+    writeFileSync(join(folder, 'mine.envtest'), Buffer.concat([Buffer.from(UTF8_BOM), Buffer.from('NEWER_NAME=purple-giraffe\nother-word-one\n')]))
+    writeFileSync(join(folder, 'nul.envtest'), Buffer.concat([Buffer.from('NEWER_NAME=silver-badger1\n'), utf16le('OLDER_NAME=orange-penguin\n', false)]))
+    const messages: string[] = []
+    for (const name of ['mine.envtest', 'nul.envtest']) {
+      let message = ''
+      try {
+        checkEnvFiles(folder, [name])
+      } catch (err) {
+        message = (err as Error).message
+      }
+      assert.notEqual(message, '', 'expected checkEnvFiles to throw')
+      messages.push(message)
+      assert.ok(message.includes(name), 'the file name')
+      assert.match(message, /not saved as plain UTF-8 text/)
+      assert.match(message, /byte-order mark/)
+      assert.match(message, /Windows PowerShell/)
+      assert.match(message, /does not read such lines/)
+      assert.match(message, /an older one can be used in its place/)
+      assert.match(message, /UTF-8 without a byte-order mark/)
+      assert.match(message, /Nothing was changed/)
+      for (const word of ['purple-giraffe', 'silver-badger1', 'orange-penguin', 'other-word-one', 'NEWER_NAME', 'OLDER_NAME']) {
+        assert.ok(!message.includes(word), `no word of the content: ${word}`)
+      }
+      assert.ok(!message.includes(folder), 'no path of the folder')
+      assert.ok(!message.includes('\u0000') && !message.includes('﻿'), 'no byte of the file')
+    }
+    // the same words whatever the trouble: only the name differs
+    assert.equal(messages[0]!.replace('mine.envtest', 'X'), messages[1]!.replace('nul.envtest', 'X'))
+  })
+})
+
+test('the first file in trouble stops the look: the second is not looked at', () => {
+  inTempFolder((folder) => {
+    writeFileSync(join(folder, 'first.envtest'), utf16le('A_NAME=made-up-word\r\n', true))
+    // a folder under the second name: reading it would throw another error, and that would show
+    mkdirSync(join(folder, 'second.envtest'))
+    assert.throws(
+      () => checkEnvFiles(folder, ['first.envtest', 'second.envtest']),
+      (err: Error) => err.message.includes('first.envtest') && !err.message.includes('second.envtest'),
+    )
+    // and when the first is fine, the second is looked at, and its trouble is the one reported
+    writeFileSync(join(folder, 'first.envtest'), 'A_NAME=made-up-word\r\n')
+    rmSync(join(folder, 'second.envtest'), { recursive: true })
+    writeFileSync(join(folder, 'second.envtest'), Buffer.concat([Buffer.from(UTF8_BOM), Buffer.from('A_NAME=x\n')]))
+    assert.throws(() => checkEnvFiles(folder, ['first.envtest', 'second.envtest']), /second\.envtest/)
+  })
+})
+
+test('a run of these tests leaves no temporary folder behind', () => {
+  const mine = () => readdirSync(tmpdir()).filter((name) => name.startsWith('seedenvtest-'))
+  const before = mine()
+  inTempFolder((folder) => {
+    writeFileSync(join(folder, 'a.envtest'), 'A_NAME=made-up-word\n')
+    assert.doesNotThrow(() => checkEnvFiles(folder, ['a.envtest']))
+  })
+  assert.deepEqual(mine(), before)
+})
+
+/** True when main() makes the env-file check as its very first statement, before the password helper and before any pool or connection. */
+function envCheckComesFirst(source: string): boolean {
+  const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+  const start = code.indexOf('async function main()')
+  if (start < 0) return false
+  const body = code.slice(code.indexOf('{', start) + 1)
+  const call = "checkEnvFiles(process.cwd(), ['.env.local', '.env'])"
+  const check = body.indexOf(call)
+  const password = body.indexOf('seedPassword(process.env)')
+  const pool = body.indexOf('new pg.Pool')
+  const required = body.indexOf('requireEnv(')
+  const connect = body.indexOf('.connect(')
+  if (check < 0 || password < 0 || pool < 0 || required < 0) return false
+  if (body.slice(0, check).replace(/\s+/g, '') !== 'try{') return false
+  return check < password && check < pool && check < required && (connect < 0 || check < connect)
+}
+
+test('seed.ts looks at .env.local and .env as the first thing main does, before the password helper and before any pool or connection', () => {
+  const source = readFileSync(new URL('./seed.ts', import.meta.url), 'utf8')
+  assert.ok(source.includes('async function main()'), 'the right file was read')
+  assert.match(source, /import \{ checkEnvFiles \} from '\.\/seedEnvFile'/)
+  assert.ok(envCheckComesFirst(source))
+})
+
+test('the order check bites: a call that moved after the helper or a pool, out of first place, or is missing is seen', () => {
+  const call = "checkEnvFiles(process.cwd(), ['.env.local', '.env'])"
+  const tail = "seedPassword(process.env)\n  new pg.Pool(requireEnv('X'))\n}"
+  assert.ok(envCheckComesFirst(`async function main() {\n  try {\n    ${call}\n  } catch (e) {}\n  ${tail}`))
+  assert.ok(!envCheckComesFirst(`async function main() {\n  seedPassword(process.env)\n  try {\n    ${call}\n  } catch (e) {}\n  new pg.Pool(requireEnv('X'))\n}`), 'after the helper')
+  assert.ok(!envCheckComesFirst(`async function main() {\n  try {\n    x()\n  } catch (e) {}\n  ${tail.replace('new pg.Pool', call + '\n  new pg.Pool')}`), 'after the helper, before the pool')
+  assert.ok(!envCheckComesFirst(`async function main() {\n  new pg.Pool(requireEnv('X'))\n  try {\n    ${call}\n  } catch (e) {}\n  seedPassword(process.env)\n}`), 'after a pool')
+  assert.ok(!envCheckComesFirst(`async function main() {\n  const a = 1\n  try {\n    ${call}\n  } catch (e) {}\n  ${tail}`), 'not the first statement')
+  assert.ok(!envCheckComesFirst(`async function main() {\n  ${tail}`), 'no call at all')
+  assert.ok(!envCheckComesFirst(`// async function main() {} in a comment\nconst a = 1`), 'no main at all')
 })

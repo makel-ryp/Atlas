@@ -40,6 +40,7 @@ import {
   atlasIntakeSubmissions,
 } from '@ryp/eco/schema'
 import { seedPassword, seedDoneLine } from './seedPassword'
+import { checkEnvFiles } from './seedEnvFile'
 
 interface SeedPerson {
   email: string
@@ -160,7 +161,16 @@ async function upsertFirebaseUser(
 }
 
 async function main() {
-  // First thing, before any connection is opened: the password comes from SEED_PASSWORD only, and
+  // Very first, before the checks below and before any connection: the env files this seed is
+  // started with must be plain UTF-8 text, or node's reader skips lines and an older setting wins.
+  try {
+    checkEnvFiles(process.cwd(), ['.env.local', '.env'])
+  } catch (err) {
+    console.error((err as Error).message)
+    process.exit(1)
+  }
+
+  // Then, before any connection is opened: the password comes from SEED_PASSWORD only, and
   // the seed stops here with a plain message when it is not set.
   let password: string
   try {
