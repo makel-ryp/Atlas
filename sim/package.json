@@ -8,7 +8,7 @@
   },
   "scripts": {
     "start": "tsx hub/src/main.ts",
-    "test": "node db-test/run.mjs check && tsc -p tsconfig.json && tsx --test \"core/test/*.test.ts\" \"hub/test/*.test.ts\" \"collector/test/*.test.ts\" && node db-test/run.mjs",
+    "test": "node run-tests.mjs",
     "keys": "tsx hub/src/keys.ts"
   },
   "dependencies": {

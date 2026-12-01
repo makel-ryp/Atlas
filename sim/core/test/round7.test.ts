@@ -78,12 +78,15 @@ test('V3. an array with holes is refused', () => {
 
 test('V4. a record with more than 250,000 values is refused, by the parser and by ingest', () => {
   const chunk = () => new Array(90_000).fill(0);
-  refusedFast('three arrays of 90,000', () => ({ ...rec(), A: chunk(), B: chunk(), C: chunk() }) as unknown as ShotRecord);
-  refusedFast('wide object', () => {
+  // The large records are built here, before the clock starts: the 1,000 ms bound is on the refusal alone.
+  const threeArrays = { ...rec(), A: chunk(), B: chunk(), C: chunk() } as unknown as ShotRecord;
+  const wide = (() => {
     const o: Record<string, number> = {};
     for (let i = 0; i < 260_000; i++) o[`k${i}`] = i;
     return { ...rec(), W: o } as unknown as ShotRecord;
-  });
+  })();
+  refusedFast('three arrays of 90,000', () => threeArrays);
+  refusedFast('wide object', () => wide);
   const text = JSON.stringify([{ ...rec(), A: chunk(), B: chunk(), C: chunk() }]);
   assert.throws(() => parseRoundFile(text), UnknownLayoutError);
   // two arrays of 100,000 are within the budget
