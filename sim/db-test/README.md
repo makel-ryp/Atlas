@@ -21,7 +21,10 @@ npm run db-leftovers
 ```
 
 lists every `sim-pg-test-...` folder in the temp folder: its whole path, its age, and `held: yes` when a process still names the
-folder (a database that is running, for instance) or `held: no`. It removes nothing.
+folder (a database that is running, for instance) or `held: no`. It removes nothing. The age is the time since an entry was last
+made or removed at its top level (the folder's own last change): for a run that was stopped from outside, that is about when it
+started its database, or later if it was stopped while it removed the folder. It is there to help you choose; nothing is ever
+removed by age.
 
 ```
 npm run db-leftovers -- remove <whole path of one folder, as the list prints it>

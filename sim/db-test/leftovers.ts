@@ -10,7 +10,12 @@ import { PREFIX, listProcesses, norm, type Proc } from './helper.js';
 
 export interface Leftover {
   path: string;
-  /** Time since the folder was made (its own last change; the files inside it do not move it). */
+  /**
+   * Time since the folder's own last change: since an entry was last made or removed at its top level. A write to a file that is
+   * there, or anything below its subfolders, does not move it. For a folder of this tool that is about when its run started its
+   * database (the run makes `pw`, `data` and then `pg.log` at the top level), or later if the run was stopped while it removed the
+   * folder. It is shown to help a person choose; nothing is removed by age.
+   */
   ageMs: number;
   /** Whether any process other than this command and the programs that started it names the folder on its command line. */
   held: boolean;

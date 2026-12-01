@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -138,5 +138,36 @@ test('D4. through the command: remove needs exactly one folder, refuses a held o
   } finally {
     decoy.kill();
     for (const d of [free, other, held]) rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('D5. the age the listing gives is the time since an entry was last made or removed at the folder\'s top level (not since the folder was made), and the papers say so', { timeout: 60_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'sim-leftovers-age-'));
+  try {
+    const dir = join(root, `${PREFIX}age`);
+    mkdirSync(join(dir, 'data'), { recursive: true });
+    const ageOf = (): number => {
+      const l = listLeftovers({ tmp: root, processes: () => [] });
+      assert.equal(l.length, 1);
+      return l[0]!.ageMs;
+    };
+    await new Promise((r) => setTimeout(r, 1_600));
+    assert.ok(ageOf() >= 1_400, `nothing changed: the age counts from the folder's making (${ageOf()} ms)`);
+    writeFileSync(join(dir, 'pg.log'), ''); // an entry made at the top level moves it
+    assert.ok(ageOf() < 1_000, `a new entry at the top level makes the age young again (${ageOf()} ms)`);
+    await new Promise((r) => setTimeout(r, 1_600));
+    writeFileSync(join(dir, 'data', 'postmaster.pid'), '1\n'); // an entry inside a subfolder does not
+    writeFileSync(join(dir, 'pg.log'), 'more\n'); // nor does a write to a file that is there
+    assert.ok(ageOf() >= 1_400, `changes below the top level leave the age (${ageOf()} ms)`);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+  const flat = (s: string): string => s.replace(/\s+/g, ' ');
+  const code = flat(readFileSync(join(here, 'leftovers.ts'), 'utf8'));
+  const readme = flat(readFileSync(join(here, 'README.md'), 'utf8'));
+  const cliText = flat(readFileSync(join(here, 'leftovers-cli.ts'), 'utf8'));
+  for (const [name, text] of [['leftovers.ts', code], ['README.md', readme], ['leftovers-cli.ts', cliText]] as const) {
+    assert.ok(text.includes('since an entry was last made or removed at its top level'), `${name} says what the age is`);
+    assert.equal(/since the folder was made|the files inside it do not move it/.test(text), false, `${name} no longer says the age is since the folder was made`);
   }
 });
