@@ -26,8 +26,17 @@ export type HostedState = 'waiting' | 'loading' | 'ready' | 'ending';
  * over this is refused 413, and the bay program does not send it again. The hub of one PC keeps its own 32 MB.
  */
 export const HOSTED_MAX_BODY_BYTES = 16 * 1024 * 1024;
-/** Key lookups that may be in flight at once; the pool holds one connection more (for the health look), so no lookup waits in a queue. */
+/**
+ * Key lookups that may be in flight at once for a key the server knows to be live (the main lane). Every request is
+ * looked up in the database before it is served; the lane only says which cap it counts against.
+ */
 export const MAX_KEY_LOOKUPS = 4;
+/**
+ * Key lookups in flight at once for any other key-shaped key (the small lane): a wrong key, a withdrawn one, or a key made
+ * since the server last read the live keys. A caller with no key can fill this lane and nothing else, so a real bay's
+ * lookups never wait behind it. When it is full the answer is 503 busy at once.
+ */
+export const MAX_UNKNOWN_LOOKUPS = 2;
 
 export interface HostedOptions {
   /** The database address. Never printed. */
@@ -38,8 +47,12 @@ export interface HostedOptions {
   host?: string;
   /** Default 16 MiB (HOSTED_MAX_BODY_BYTES). */
   maxBodyBytes?: number;
-  /** Key lookups in flight at once; above it the answer is 503 busy and nothing is queued. Default 4. */
+  /** Lookups in flight at once for a key whose fingerprint is in the live set (the main lane); above it the answer is 503 busy and nothing is queued. Default 4. */
   maxKeyLookups?: number;
+  /** Lookups in flight at once for any other key-shaped key (the small lane), same answer above it. Default 2. */
+  maxUnknownLookups?: number;
+  /** How often the live fingerprints are read again from the database. Default 5000 ms. */
+  liveEveryMs?: number;
   /** How often /healthz's picture of the database is refreshed. Default 3000 ms. */
   healthEveryMs?: number;
   /** The server's own timeouts, so that none is Node's default. Defaults: headers 10 s, request 60 s, keep-alive 5 s. */
@@ -61,8 +74,8 @@ export interface HostedOptions {
     commit?: (client: pg.Client) => Promise<void>;
     /** Replaces the look at the database that /healthz is answered from. A test counts it or makes it fail. */
     health?: () => Promise<void>;
-    /** Runs inside every key lookup, before its query. A test holds lookups here to fill the cap. */
-    keyLookup?: () => Promise<void>;
+    /** Runs inside every key lookup, before its query, told which lane the lookup took. A test holds lookups here to fill a cap. */
+    keyLookup?: (lane: 'main' | 'small') => Promise<void>;
   };
 }
 
@@ -73,6 +86,10 @@ export interface Hosted {
   state(): HostedState;
   /** Resolves when the server holds the writer lock and has read its posts back. Rejects if it is closed or ends first. */
   whenReady(): Promise<void>;
+  /** The caps of the two lookup lanes. */
+  lanes(): { main: number; small: number };
+  /** The fingerprints of the keys the server believes live: only fingerprints, never a key. For the tests. */
+  liveFingerprints(): string[];
   /** The numbers this server runs with, for the report and the tests. */
   limits(): { maxBodyBytes: number; maxKeyLookups: number; healthEveryMs: number; headersTimeoutMs: number; requestTimeoutMs: number; keepAliveTimeoutMs: number };
 }
@@ -132,6 +149,8 @@ export function createHosted(options: HostedOptions): Hosted {
   const exit = options.exit ?? ((code: number) => process.exit(code));
   const limit = options.maxBodyBytes ?? HOSTED_MAX_BODY_BYTES;
   const maxLookups = options.maxKeyLookups ?? MAX_KEY_LOOKUPS;
+  const maxUnknown = options.maxUnknownLookups ?? MAX_UNKNOWN_LOOKUPS;
+  const liveMs = options.liveEveryMs ?? 5000;
   const healthMs = options.healthEveryMs ?? 3000;
   const headersTimeoutMs = options.headersTimeoutMs ?? 10_000;
   const requestTimeoutMs = options.requestTimeoutMs ?? 60_000;
@@ -152,6 +171,13 @@ export function createHosted(options: HostedOptions): Hosted {
   let exitTimer: NodeJS.Timeout | undefined;
   let activePosts = 0;
   let lookups = 0;
+  let unknownLookups = 0;
+  // The fingerprints of the keys that were live at the last look at the database, and of every key a lookup has found since.
+  // It only chooses the lane of a request: every request is still looked up, so a withdrawn key is refused at once.
+  let live = new Set<string>();
+  let foundSinceLook = new Set<string>();
+  let reading = false;
+  let liveTimer: NodeJS.Timeout | undefined;
   // What /healthz answers from: whether the last look at the database worked. A timer refreshes it; no request makes a query.
   let dbOk = false;
   let looking = false;
@@ -172,6 +198,23 @@ export function createHosted(options: HostedOptions): Hosted {
       dbOk = false;
     } finally {
       looking = false;
+    }
+  }
+
+  /** Reads the fingerprints of the live keys. A failed read leaves the set as it is. */
+  async function readLive(): Promise<void> {
+    if (reading || closing || pool === undefined) return;
+    reading = true;
+    foundSinceLook = new Set();
+    try {
+      const r = await pool.query('select fingerprint from sim_keys where withdrawn is null');
+      const next = new Set((r.rows as Array<{ fingerprint: string }>).map((x) => x.fingerprint));
+      for (const f of foundSinceLook) next.add(f);
+      live = next;
+    } catch {
+      // the set stays as it was; the next look tries again
+    } finally {
+      reading = false;
     }
   }
 
@@ -196,6 +239,12 @@ export function createHosted(options: HostedOptions): Hosted {
   }
 
   function refuseAndDrain(req: IncomingMessage, res: ServerResponse, status: number, body: unknown, extra: Record<string, string> = {}): void {
+    // A request sent with `Connection: close` is closed by Node as soon as its answer is written, and body bytes still
+    // arriving then reset the socket, so the client may read ECONNRESET instead of the answer. For a request whose body is
+    // not yet read, the socket is therefore kept until the body has ended (then closed here) or the 2 s are over.
+    const closeAsked = /(^|,)\s*close\s*(,|$)/i.test(String(req.headers.connection ?? ''));
+    const keepForDrain = closeAsked && extra.Connection === undefined && !req.complete;
+    if (keepForDrain) res.shouldKeepAlive = true;
     send(res, status, body, extra);
     req.resume();
     const timer = setTimeout(() => req.destroy(), 2000);
@@ -203,6 +252,13 @@ export function createHosted(options: HostedOptions): Hosted {
     const stop = (): void => clearTimeout(timer);
     req.once('end', stop);
     req.once('close', stop);
+    if (keepForDrain) {
+      const closeNow = (): void => {
+        const socket = res.socket;
+        if (socket !== null && !socket.destroyed) socket.end();
+      };
+      req.once('end', () => (res.writableFinished ? closeNow() : res.once('finish', closeNow)));
+    }
   }
 
   function readBody(req: IncomingMessage): Promise<Buffer> {
@@ -422,19 +478,31 @@ export function createHosted(options: HostedOptions): Hosted {
   async function keyBay(req: IncomingMessage): Promise<{ bay: string } | { status: 401 | 503 }> {
     const m = TOKEN_RE.exec(req.headers.authorization ?? '');
     if (m === null) return { status: 401 };
-    // Above the cap the answer is 503 busy at once: nothing waits for a connection, so a flood of key-shaped requests
-    // cannot hold up the bays' own lookups for more than the lookups that are already running.
-    if (lookups >= maxLookups) return { status: 503 };
-    lookups++;
+    // Two lanes. A key whose fingerprint is in the live set takes a slot of the main cap; any other key-shaped key takes a
+    // slot of the small cap. Above its cap a lookup is answered 503 busy at once and nothing waits for a connection, so
+    // a flood of wrong keys fills the small lane and cannot hold up the bays' own lookups. Either way the lookup below is
+    // made: the set never lets a request in.
+    const fp = fingerprintOf(m[1] as string);
+    const main = live.has(fp);
+    if (main ? lookups >= maxLookups : unknownLookups >= maxUnknown) return { status: 503 };
+    if (main) lookups++;
+    else unknownLookups++;
     try {
-      if (options.hooks?.keyLookup) await options.hooks.keyLookup();
-      const r = await (pool as pg.Pool).query('select bay from sim_keys where fingerprint = $1 and withdrawn is null limit 1', [fingerprintOf(m[1] as string)]);
-      if (r.rows.length === 0) return { status: 401 };
+      if (options.hooks?.keyLookup) await options.hooks.keyLookup(main ? 'main' : 'small');
+      const r = await (pool as pg.Pool).query('select bay from sim_keys where fingerprint = $1 and withdrawn is null limit 1', [fp]);
+      if (r.rows.length === 0) {
+        live.delete(fp);
+        foundSinceLook.delete(fp);
+        return { status: 401 };
+      }
+      live.add(fp);
+      foundSinceLook.add(fp);
       return { bay: (r.rows[0] as { bay: string }).bay };
     } catch {
       return { status: 503 };
     } finally {
-      lookups--;
+      if (main) lookups--;
+      else unknownLookups--;
     }
   }
 
@@ -590,7 +658,7 @@ export function createHosted(options: HostedOptions): Hosted {
     async listen() {
       if (server) throw new Error('already listening');
       closing = false;
-      pool = new pg.Pool({ connectionString: options.databaseUrl, max: maxLookups + 1, connectionTimeoutMillis: 5000, idleTimeoutMillis: 30_000 });
+      pool = new pg.Pool({ connectionString: options.databaseUrl, max: maxLookups + maxUnknown + 2, connectionTimeoutMillis: 5000, idleTimeoutMillis: 30_000 });
       pool.on('error', () => undefined);
       // Every timeout is set here, none is left to Node's default. connectionsCheckingInterval is how often Node looks for
       // connections past their header and request timeouts: its default (30 s) would stretch a 10 s timeout to 40 s.
@@ -612,7 +680,9 @@ export function createHosted(options: HostedOptions): Hosted {
       dbOk = false;
       // The first look is made before listen() returns, so /healthz knows something from the first request that is asked
       // after the port is open (at most the pool's connection timeout, 5 s, when the database cannot be reached).
-      await lookAtDatabase();
+      await Promise.all([lookAtDatabase(), readLive()]);
+      liveTimer = setInterval(() => void readLive(), liveMs);
+      liveTimer.unref();
       healthTimer = setInterval(() => void lookAtDatabase(), healthMs);
       healthTimer.unref();
       void attempt();
@@ -622,6 +692,7 @@ export function createHosted(options: HostedOptions): Hosted {
       closing = true;
       if (retryTimer) clearTimeout(retryTimer);
       if (healthTimer) clearInterval(healthTimer);
+      if (liveTimer) clearInterval(liveTimer);
       if (exitTimer) clearTimeout(exitTimer);
       const s = server;
       server = undefined;
@@ -647,6 +718,8 @@ export function createHosted(options: HostedOptions): Hosted {
       setState('ending');
     },
     address: () => bound,
+    lanes: () => ({ main: maxLookups, small: maxUnknown }),
+    liveFingerprints: () => [...live],
     limits: () => ({ maxBodyBytes: limit, maxKeyLookups: maxLookups, healthEveryMs: healthMs, headersTimeoutMs, requestTimeoutMs, keepAliveTimeoutMs }),
     state: () => state,
     whenReady() {
