@@ -12,7 +12,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import net from 'node:net';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const PREFIX = 'sim-pg-test-';
@@ -60,7 +60,19 @@ function listProcesses(): Proc[] {
   return out;
 }
 
-/** Our processes: the listing's own helper process is never ours. */
+/** The program a command line starts: its first word, which may be quoted. */
+function programOf(cmd: string): string {
+  const c = cmd.trim();
+  if (c.startsWith('"')) return c.slice(1, Math.max(1, c.indexOf('"', 1)));
+  return c.split(/\s/)[0] ?? '';
+}
+
+/** A program of the Postgres that this package supplies (postgres, pg_ctl, initdb...): never any other process that happens to name a folder. */
+function isOurPostgres(p: Proc): boolean {
+  return norm(programOf(p.cmd)).startsWith(norm(binDir()) + '/');
+}
+
+/** Our processes: the listing's own helper process is never ours. With a folder, only programs of our Postgres that name it. */
 function ours(procs: Proc[], folder?: string): Proc[] {
   const bin = norm(binDir());
   const dir = folder ? norm(folder) : undefined;
@@ -68,9 +80,25 @@ function ours(procs: Proc[], folder?: string): Proc[] {
   return procs.filter((p) => {
     if (p.pid === process.pid) return false;
     const c = norm(p.cmd);
-    if (dir !== undefined) return c.includes(dir) || (c.includes(bin) && (!alive.has(p.ppid) || p.ppid === 1));
+    if (dir !== undefined) return (c.includes(dir) && isOurPostgres(p)) || (c.includes(bin) && (!alive.has(p.ppid) || p.ppid === 1));
     return c.includes(bin);
   });
+}
+
+/**
+ * Whether the database of a data folder is running: the process id on the first line of its postmaster.pid is a process of
+ * our Postgres whose command line names that folder. A pid that runs nothing, or runs something else, is not a database.
+ */
+function isRunning(folder: string, procs: Proc[]): boolean {
+  let pid: number;
+  try {
+    pid = Number(readFileSync(join(folder, 'data', 'postmaster.pid'), 'utf8').split('\n')[0]);
+  } catch {
+    return false;
+  }
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+  const p = procs.find((q) => q.pid === pid);
+  return p !== undefined && isOurPostgres(p) && norm(p.cmd).includes(norm(join(folder, 'data')));
 }
 
 function endProcess(pid: number): void {
@@ -122,6 +150,12 @@ async function ctlStop(dataDir: string): Promise<void> {
 export const LIVE_GRACE_MS = 15 * 60_000;
 
 export interface SweepOptions {
+  /**
+   * The data folders the sweep may stop and remove, and no others. Given, the sweep looks at these folders only (each must be
+   * a folder of ours: its name begins with PREFIX and it lies in the OS temp folder). Left out, it looks at every folder of
+   * ours, which only the start of a test database does, always with the grace below.
+   */
+  folders?: string[];
   /** Default LIVE_GRACE_MS. A killed run's database is swept only when it is older than this; 0 takes any age. */
   minAgeMs?: number;
   /** Default Date.now. A test moves the clock to see an old database. */
@@ -144,7 +178,7 @@ function startedAt(folder: string): number {
 
 /**
  * Stops every data folder with our prefix left by a killed run, and removes it. Returns how many it removed.
- * A folder whose database is running (a process with that data folder in its command line) and was started less than
+ * A folder whose database is running (the process id in its postmaster.pid is a process of our Postgres that names the folder) and was started less than
  * fifteen minutes ago is left alone, because it may be a run of another checkout that is still going; one line says so.
  */
 export async function sweep(o: SweepOptions = {}): Promise<number> {
@@ -152,13 +186,12 @@ export async function sweep(o: SweepOptions = {}): Promise<number> {
   const now = o.now ?? Date.now;
   const log = o.log ?? ((l: string) => console.log(l));
   const tmp = tmpdir();
-  const all = readdirSync(tmp).filter((n) => n.startsWith(PREFIX)).map((n) => join(tmp, n));
+  const all = o.folders === undefined ? readdirSync(tmp).filter((n) => n.startsWith(PREFIX)).map((n) => join(tmp, n)) : o.folders.map((f) => resolve(f)).filter((f) => dirname(f) === resolve(tmp) && basename(f).startsWith(PREFIX) && existsSync(f));
   const folders: string[] = [];
   let kept = 0;
   const procs = listProcesses();
   for (const f of all) {
-    const dataDir = norm(join(f, 'data'));
-    const running = procs.some((p) => p.pid !== process.pid && norm(p.cmd).includes(dataDir));
+    const running = isRunning(f, procs);
     if (running && now() - startedAt(f) < minAge) kept++;
     else folders.push(f);
   }
