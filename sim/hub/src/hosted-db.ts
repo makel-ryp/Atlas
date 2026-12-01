@@ -57,7 +57,10 @@ export async function ensureSchema(c: pg.Client): Promise<void> {
 /** Makes a key for a bay and returns it. Nothing can print it again: only its fingerprint is kept. */
 export async function makeKey(c: pg.Client, bay: string): Promise<{ number: number; key: string }> {
   if (!BAY_RE.test(bay)) throw new KeysError('a bay name is 1 to 32 characters: lower-case letters, digits and hyphens');
-  const key = randomBytes(32).toString('base64url');
+  // A key never begins with `-` or `_`: Windows' own commands (setx among them) take a word that begins with `-` as a switch. A key is made again until
+  // its first character is a letter or a digit (about one in thirty-two is made again). Keys already made stay valid; the server's check is unchanged.
+  let key = randomBytes(32).toString('base64url');
+  while (!/^[A-Za-z0-9]/.test(key)) key = randomBytes(32).toString('base64url');
   const r = await c.query('insert into sim_keys (bay, fingerprint) values ($1, $2) returning id', [bay, fingerprintOf(key)]);
   return { number: Number((r.rows[0] as { id: string }).id), key };
 }

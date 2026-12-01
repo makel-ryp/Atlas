@@ -397,12 +397,17 @@ test('D1. the 409 line names a README heading, and that heading is there exactly
 
 // ---- process.kill is allowed in the pin's list only as a look, never as a signal ----
 
-/** Every whole word `kill` in a source text, however it is spelled round it: a call, an alias, a destructured name, a quoted property. */
+/** Every occurrence of the whole word `kill` in a source text, however it is spelled round it (a call, an alias, a destructured name, a quoted property): one entry per occurrence, holding the line it stands on. */
 function killWords(src: string): string[] {
-  return [...src.matchAll(/^.*\bkill\b.*$/gm)].map((m) => m[0].trim());
+  const found: string[] = [];
+  for (const line of src.split(/\r?\n/)) for (const _ of line.matchAll(/\bkill\b/g)) found.push(line.trim());
+  return found;
 }
 
-test('K1. the one whole word kill in the bay program is the look (process.kill with signal 0), and a made-up alias, quoted name or real signal beside it is found', () => {
+/** The look itself, alone on its line: nothing else may stand on that line. */
+const LOOK = 'process.kill(id, 0);';
+
+test('K1. the one whole word kill in the bay program is the look (process.kill with signal 0), alone on its line, and a made-up alias, quoted name, real signal or a second call on the same line is found', () => {
   const src = new URL('../src/', import.meta.url);
   const names = readdirSync(src).filter((n) => n.endsWith('.ts'));
   assert.ok(names.length >= 6, 'the sources were found');
@@ -410,10 +415,9 @@ test('K1. the one whole word kill in the bay program is the look (process.kill w
   for (const n of names) for (const line of killWords(readFileSync(new URL(n, src), 'utf8'))) found.push([n, line]);
   assert.equal(found.length, 1, `exactly one whole word kill in the bay program's sources: ${JSON.stringify(found)}`);
   assert.equal(found[0]![0], 'folder-lock.ts');
-  assert.match(found[0]![1], /\bprocess\.kill\(id, 0\)/, 'and it is the look, signal 0');
+  assert.equal(found[0]![1], LOOK, 'and it is the look, signal 0, the whole statement alone on its line');
   // the check bites: each of these, added beside the look, makes two
-  const look = 'process.kill(id, 0);';
-  assert.equal(killWords(look).length, 1);
+  assert.equal(killWords(LOOK).length, 1);
   const beside: Array<[string, string]> = [
     ['an alias called with a real signal', "const k = process.kill; if (id < 0) k(id, 'SIGTERM');"],
     ['a quoted property', "process['kill'](id, 'SIGTERM');"],
@@ -423,8 +427,13 @@ test('K1. the one whole word kill in the bay program is the look (process.kill w
     ['a call with a real signal', "process.kill(id, 'SIGTERM');"],
     ['a call with no signal', 'process.kill(id);'],
   ];
-  for (const [what, text] of beside) assert.equal(killWords(`${look}\n${text}`).length, 2, what);
+  for (const [what, text] of beside) assert.equal(killWords(`${LOOK}\n${text}`).length, 2, what);
+  // a second call on the look's own line is counted too (the case the earlier check let through), and the look no longer stands alone on its line
+  const sameLine = `${LOOK} if (id < 0) process.kill(id, 'SIGTERM');`;
+  assert.equal(killWords(sameLine).length, 2, 'two occurrences on one line are two');
+  assert.notEqual(killWords(`${LOOK} doSomethingElse();`)[0], LOOK, 'a statement beside the look is not the look alone');
+  assert.equal(killWords(`  ${LOOK}`)[0], LOOK, 'the indent does not matter');
   // the old check (a call spelled kill( with a second argument that is not 0) did not see the alias
   const oldCounter = (t: string): number => (t.match(/\bkill\s*\(/g) ?? []).length;
-  assert.equal(oldCounter(`${look}\nconst k = process.kill; k(id, 'SIGTERM');`), 1, 'the old count saw only the look');
+  assert.equal(oldCounter(`${LOOK}\nconst k = process.kill; k(id, 'SIGTERM');`), 1, 'the old count saw only the look');
 });
