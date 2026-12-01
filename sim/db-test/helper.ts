@@ -1,18 +1,18 @@
 // A real Postgres for the tests, on loopback, in a folder under the OS temp folder.
 //
-// The package only supplies the Postgres programs. It is stopped the way Postgres is meant to be
-// stopped (pg_ctl stop -m fast -w), never by the package's own forced stop, which on Windows leaves
-// worker processes alive. After every stop the helper checks the port is closed and that none of
-// our processes is left, and it fails if one is.
+// The package only supplies the Postgres programs. A run starts its own database, stops it the way Postgres is meant to be
+// stopped (pg_ctl stop -m fast -w), checks that none of ITS processes is left, and removes ITS folder. Nothing here ever
+// ends or removes a database the current run did not start: there is no clean-up of other runs' databases. A run that is
+// killed leaves its folder where it is; `leftovers.ts` (run by hand) lists such folders and removes one the developer names.
 //
-// "Ours" is told apart by the data folder, or by the path of the programs inside this package
-// (a worker that outlives its postmaster carries no data folder). Any other Postgres on the
-// machine is never listed, stopped or connected to.
+// "Its processes" are told apart by its own data folder and by the process tree under its own postmaster, never by the
+// path of the programs alone (another checkout's database runs programs from another path, and a live database of this
+// checkout is not ours to touch once another run started it).
 import { spawn, spawnSync } from 'node:child_process';
 import net from 'node:net';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const PREFIX = 'sim-pg-test-';
@@ -33,13 +33,13 @@ function binDir(): string {
   throw new Error('no Postgres programs found under sim/db-test/node_modules/@embedded-postgres');
 }
 
-function norm(s: string): string {
+export function norm(s: string): string {
   return s.replace(/\\/g, '/').toLowerCase();
 }
 
-type Proc = { pid: number; ppid: number; cmd: string };
+export type Proc = { pid: number; ppid: number; cmd: string };
 
-function listProcesses(): Proc[] {
+export function listProcesses(): Proc[] {
   const out: Proc[] = [];
   if (WIN) {
     const script = 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.CommandLine)" }';
@@ -60,50 +60,32 @@ function listProcesses(): Proc[] {
   return out;
 }
 
-/** The program a command line starts: its first word, which may be quoted. */
-function programOf(cmd: string): string {
-  const c = cmd.trim();
-  if (c.startsWith('"')) return c.slice(1, Math.max(1, c.indexOf('"', 1)));
-  return c.split(/\s/)[0] ?? '';
-}
-
-/** A program of the Postgres that this package supplies (postgres, pg_ctl, initdb...): never any other process that happens to name a folder. */
-function isOurPostgres(p: Proc): boolean {
-  return norm(programOf(p.cmd)).startsWith(norm(binDir()) + '/');
-}
-
-/** Our processes: the listing's own helper process is never ours. With a folder, only programs of our Postgres that name it. */
-function ours(procs: Proc[], folder?: string): Proc[] {
-  const bin = norm(binDir());
-  const dir = folder ? norm(folder) : undefined;
-  const alive = new Set(procs.map((p) => p.pid));
-  return procs.filter((p) => {
-    if (p.pid === process.pid) return false;
-    const c = norm(p.cmd);
-    if (dir !== undefined) return (c.includes(dir) && isOurPostgres(p)) || (c.includes(bin) && (!alive.has(p.ppid) || p.ppid === 1));
-    return c.includes(bin);
-  });
-}
-
 /**
- * Whether the database of a data folder is running: the process id on the first line of its postmaster.pid is a process of
- * our Postgres whose command line names that folder. A pid that runs nothing, or runs something else, is not a database.
+ * The processes of ONE run's database: those whose command line names its data folder and runs a program of this package
+ * (the postmaster, the command wrapper Windows puts around it, pg_ctl, initdb), the root process given, and everything below
+ * them in the process tree (workers carry no folder). Never the listing process itself.
  */
-function isRunning(folder: string, procs: Proc[]): boolean {
-  let pid: number;
-  try {
-    pid = Number(readFileSync(join(folder, 'data', 'postmaster.pid'), 'utf8').split('\n')[0]);
-  } catch {
-    return false;
+function ownedBy(procs: Proc[], dir: string, rootPid?: number): Proc[] {
+  const bin = norm(binDir());
+  const d = norm(dir);
+  const mine = new Set<number>();
+  for (const p of procs) {
+    if (p.pid === process.pid) continue;
+    const c = norm(p.cmd);
+    if ((c.includes(d) && c.includes(bin)) || (p.pid === rootPid && (c.includes(bin) || c.includes(d)))) mine.add(p.pid);
   }
-  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
-  const p = procs.find((q) => q.pid === pid);
-  return p !== undefined && isOurPostgres(p) && norm(p.cmd).includes(norm(join(folder, 'data')));
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const p of procs) {
+      if (p.pid !== process.pid && !mine.has(p.pid) && mine.has(p.ppid)) { mine.add(p.pid); grew = true; }
+    }
+  }
+  return procs.filter((p) => mine.has(p.pid));
 }
 
 function endProcess(pid: number): void {
   try {
-    if (WIN) spawnSync('taskkill', ['/pid', String(pid), '/f'], { timeout: 30_000 });
+    if (WIN) spawnSync('taskkill', ['/pid', String(pid), '/f'], { timeout: 30_000, windowsHide: true });
     else process.kill(pid, 'SIGKILL');
   } catch {
     // already gone
@@ -146,73 +128,33 @@ async function ctlStop(dataDir: string): Promise<void> {
   await run('pg_ctl', ['stop', '-D', dataDir, '-m', 'fast', '-w', '-t', '30'], 60_000);
 }
 
-/** A database that is running and was started less than this long ago is left alone by the sweep. */
-export const LIVE_GRACE_MS = 15 * 60_000;
+// The databases this process started and has not yet stopped. Only these are ever ended by the exit handlers below.
+const started = new Map<string, { dir: string; dataDir: string; pid: number }>();
+let handlersSet = false;
 
-export interface SweepOptions {
-  /**
-   * The data folders the sweep may stop and remove, and no others. Given, the sweep looks at these folders only (each must be
-   * a folder of ours: its name begins with PREFIX and it lies in the OS temp folder). Left out, it looks at every folder of
-   * ours, which only the start of a test database does, always with the grace below.
-   */
-  folders?: string[];
-  /** Default LIVE_GRACE_MS. A killed run's database is swept only when it is older than this; 0 takes any age. */
-  minAgeMs?: number;
-  /** Default Date.now. A test moves the clock to see an old database. */
-  now?: () => number;
-  /** Where the one line about databases left alone goes. Default console.log. */
-  log?: (line: string) => void;
-}
-
-/** When the database of a data folder was started: the postmaster's own start time, else the age of its pid file or folder. */
-function startedAt(folder: string): number {
-  const pidFile = join(folder, 'data', 'postmaster.pid');
-  try {
-    const startSeconds = Number(readFileSync(pidFile, 'utf8').split('\n')[2]);
-    if (Number.isFinite(startSeconds) && startSeconds > 0) return startSeconds * 1000;
-    return statSync(pidFile).mtimeMs;
-  } catch {
-    return statSync(folder).birthtimeMs;
+/** Ends, at once and in order, what this process started and did not stop: used when the run exits, throws or is interrupted. */
+function endOwnSync(): void {
+  for (const [key, db] of [...started]) {
+    started.delete(key);
+    try {
+      if (existsSync(join(db.dataDir, 'postmaster.pid'))) {
+        spawnSync(join(binDir(), exe('pg_ctl')), ['stop', '-D', db.dataDir, '-m', 'fast', '-w', '-t', '20'], { stdio: 'ignore', timeout: 40_000, windowsHide: true });
+      }
+      for (const p of ownedBy(listProcesses(), db.dir, db.pid)) endProcess(p.pid);
+    } catch {
+      // the folder is still removed below; a leftover that stays is listed by leftovers.ts
+    }
+    try { rmSync(db.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { /* left for leftovers.ts */ }
   }
 }
 
-/**
- * Stops every data folder with our prefix left by a killed run, and removes it. Returns how many it removed.
- * A folder whose database is running (the process id in its postmaster.pid is a process of our Postgres that names the folder) and was started less than
- * fifteen minutes ago is left alone, because it may be a run of another checkout that is still going; one line says so.
- */
-export async function sweep(o: SweepOptions = {}): Promise<number> {
-  const minAge = o.minAgeMs ?? LIVE_GRACE_MS;
-  const now = o.now ?? Date.now;
-  const log = o.log ?? ((l: string) => console.log(l));
-  const tmp = tmpdir();
-  const all = o.folders === undefined ? readdirSync(tmp).filter((n) => n.startsWith(PREFIX)).map((n) => join(tmp, n)) : o.folders.map((f) => resolve(f)).filter((f) => dirname(f) === resolve(tmp) && basename(f).startsWith(PREFIX) && existsSync(f));
-  const folders: string[] = [];
-  let kept = 0;
-  const procs = listProcesses();
-  for (const f of all) {
-    const running = isRunning(f, procs);
-    if (running && now() - startedAt(f) < minAge) kept++;
-    else folders.push(f);
+function setHandlers(): void {
+  if (handlersSet) return;
+  handlersSet = true;
+  process.on('exit', endOwnSync);
+  for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGBREAK', 149]] as const) {
+    try { process.on(sig, () => { endOwnSync(); process.exit(code); }); } catch { /* the platform has no such signal */ }
   }
-  if (kept > 0) log(`sweep: left ${kept} running test database${kept === 1 ? '' : 's'} alone (started less than fifteen minutes ago, so it may be another checkout's run)`);
-  for (const f of folders) {
-    await ctlStop(join(f, 'data'));
-    for (const p of ours(listProcesses(), f)) endProcess(p.pid);
-    await pause(300);
-    rmSync(f, { recursive: true, force: true, maxRetries: 25, retryDelay: 200 });
-    if (existsSync(f)) throw new Error('the sweep could not remove a data folder of ours');
-  }
-  // A worker whose postmaster is gone and whose folder is already removed is still ours.
-  const orphan = (p: Proc, alive: Set<number>): boolean => !alive.has(p.ppid) || p.ppid === 1;
-  const alive0 = new Set(listProcesses().map((q) => q.pid));
-  for (const p of ours(listProcesses()).filter((q) => orphan(q, alive0))) endProcess(p.pid);
-  const after = listProcesses();
-  const alive1 = new Set(after.map((q) => q.pid));
-  // what counts as left: orphans of ours, and anything of ours that names a folder just swept (a live database that was kept is not left)
-  const left = ours(after).filter((p) => orphan(p, alive1) || folders.some((f) => norm(p.cmd).includes(norm(f))));
-  if (left.length > 0 && folders.length > 0) throw new Error(`the sweep left ${left.length} process(es) of ours`);
-  return folders.length;
 }
 
 export type TestDb = {
@@ -223,33 +165,37 @@ export type TestDb = {
   dir: string;
   pid: number;
   startMs: number;
-  /** Stops it, checks nothing of ours is left, removes the folder. Throws if anything was left. */
+  /** Stops it, checks nothing of its own is left, removes the folder. Throws if anything was left. */
   stop(): Promise<{ stopMs: number }>;
 };
 
 export async function startTestDb(): Promise<TestDb> {
-  const swept = await sweep();
-  if (swept > 0) console.log(`sweep: cleaned ${swept} data folder(s) left by a killed run`);
   const t0 = Date.now();
   const dir = mkdtempSync(join(tmpdir(), PREFIX));
   const dataDir = join(dir, 'data');
+  const key = resolve(dir);
+  started.set(key, { dir, dataDir, pid: 0 });
+  setHandlers();
   const pw = join(dir, 'pw');
   writeFileSync(pw, PASSWORD + '\n');
   const port = await freePort();
   const init = await run('initdb', ['-D', dataDir, '-U', USER, '-A', 'scram-sha-256', `--pwfile=${pw}`, '-E', 'UTF8', '--no-locale'], 120_000);
   if (init.code !== 0) {
+    started.delete(key);
     rmSync(dir, { recursive: true, force: true });
     throw new Error('initdb failed');
   }
   const start = await run('pg_ctl', ['start', '-D', dataDir, '-w', '-t', '60', '-l', join(dir, 'pg.log'), '-o', `-p ${port} -c listen_addresses=127.0.0.1 -c fsync=off`], 90_000);
   if (start.code !== 0) {
     await ctlStop(dataDir);
-    for (const p of ours(listProcesses(), dir)) endProcess(p.pid);
+    for (const p of ownedBy(listProcesses(), dir)) endProcess(p.pid);
     await pause(300);
+    started.delete(key);
     rmSync(dir, { recursive: true, force: true, maxRetries: 25, retryDelay: 200 });
     throw new Error('pg_ctl start failed');
   }
   const pid = Number(readFileSync(join(dataDir, 'postmaster.pid'), 'utf8').split('\n')[0]);
+  started.set(key, { dir, dataDir, pid });
   const startMs = Date.now() - t0;
   let stopped = false;
   return {
@@ -258,23 +204,33 @@ export async function startTestDb(): Promise<TestDb> {
       if (stopped) return { stopMs: 0 };
       stopped = true;
       const t1 = Date.now();
+      const snapshot = new Set(ownedBy(listProcesses(), dir, pid).map((p) => p.pid)); // its own tree, taken before the stop
       await ctlStop(dataDir);
       const stopMs = Date.now() - t1;
       const problems: string[] = [];
+      const binN = norm(binDir());
+      const leftOf = (): Proc[] => {
+        const now = listProcesses();
+        // a process of the snapshot that is still running a program of this package (an id reused by anything else is not ours), or
+        // anything that still names this folder
+        const again = new Set(ownedBy(now, dir).map((p) => p.pid));
+        return now.filter((p) => p.pid !== process.pid && ((snapshot.has(p.pid) && norm(p.cmd).includes(binN)) || again.has(p.pid)));
+      };
       let open = true;
       let left: Proc[] = [];
       for (let i = 0; i < 30; i++) {
         open = await portOpen(port);
-        left = ours(listProcesses(), dir);
+        left = leftOf();
         if (!open && left.length === 0) break;
         await pause(200);
       }
       if (open) problems.push('the port is still open after the stop');
       if (left.length > 0) {
-        problems.push(`${left.length} process(es) of ours are still running after the stop`);
-        for (const p of left) endProcess(p.pid); // they are ours; end them so the next run starts clean
+        problems.push(`${left.length} process(es) of its own are still running after the stop`);
+        for (const p of left) endProcess(p.pid); // they are its own; end them so nothing of this run is left
         await pause(500);
       }
+      started.delete(key);
       rmSync(dir, { recursive: true, force: true, maxRetries: 25, retryDelay: 200 });
       if (existsSync(resolve(dir))) problems.push('the data folder could not be removed');
       if (problems.length > 0) throw new Error(problems.join('; '));

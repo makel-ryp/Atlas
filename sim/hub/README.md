@@ -126,3 +126,5 @@ inside those gaps. The hub notices at the next post.
 ## Tests
 
 `npm run test:sim` runs the library's tests, the hub's (`sim/hub/test`), the bay program's, and the database tests of the hosted server (`sim/db-test`, one file at a time). It needs `npm ci` in `sim/` and in `sim/db-test`; it fails with a plain message, not a skip, when one is missing.
+
+A database test run ends and removes only the database it started itself. A run that is stopped from outside leaves its folder; `npm --prefix sim run db-leftovers` lists such folders (path, age, whether a process holds each) and removes nothing, and `npm --prefix sim run db-leftovers -- remove <path>` removes the one folder you name if no process holds it. See `sim/db-test/README.md`.

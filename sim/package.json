@@ -9,7 +9,8 @@
   "scripts": {
     "start": "tsx hub/src/main.ts",
     "test": "node run-tests.mjs",
-    "keys": "tsx hub/src/keys.ts"
+    "keys": "tsx hub/src/keys.ts",
+    "db-leftovers": "tsx db-test/leftovers-cli.ts"
   },
   "dependencies": {
     "pg": "8.23.0",
