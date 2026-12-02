@@ -1,6 +1,6 @@
 // Card 13, fix round 6: the key is made on the bay PC and only its fingerprint is enrolled (npm run keys -- add); the readiness check (npm run check).
 // Everything runs against the embedded Postgres a test starts and a server on loopback. Keys made here stay in memory or in a temporary folder.
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -13,6 +13,22 @@ import { runKeys } from '../hub/src/keys-cli.js';
 import { runCheck, checkedOrigin } from '../hub/src/check-cli.js';
 import { admin, closeAll, copies, getRounds, postShots, startHosted, STREAM_A, tablesText, urlOf, withDatabase, type Running } from './hosted-helper.js';
 import type { TestDb } from './helper.js';
+
+// F5-r6: every folder these tests make is made here and removed when the file's tests end, whatever they did (a folder holds a test key's file).
+const folders: string[] = [];
+function tempFolder(): string {
+  const d = mkdtempSync(join(tmpdir(), 'sim-enrol-test-'));
+  folders.push(d);
+  return d;
+}
+after(() => {
+  const made = folders.splice(0);
+  assert.ok(made.length >= 4, `the tests made folders to remove (${made.length})`);
+  for (const d of made) {
+    rmSync(d, { recursive: true, force: true });
+    assert.equal(existsSync(d), false, 'a folder these tests made is gone');
+  }
+});
 
 const STREAM_C = 'c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0';
 
@@ -42,8 +58,7 @@ async function liveCheckKeys(c: pg.Client): Promise<number> {
 test('E1. add takes only a full fingerprint of the right shape, never a repeat, never the reserved bay; it prints the bay, the number and the check value, no more', { timeout: 240_000 }, async () => {
   await withDatabase(async (db) => {
     const c = await admin(db);
-    const dir = mkdtempSync(join(tmpdir(), 'sim-enrol-test-'));
-    const made: string[] = [dir];
+    const dir = tempFolder();
     try {
       const pc = bayPc(dir);
       const fp = pc.fingerprint;
@@ -89,9 +104,7 @@ test('E1. add takes only a full fingerprint of the right shape, never a repeat, 
       assert.equal(afterWithdraw.code, 1);
 
       // the reserved bay, by every hand route
-      const otherDir = mkdtempSync(join(tmpdir(), 'sim-enrol-test-'));
-      made.push(otherDir);
-      const other = bayPc(otherDir);
+      const other = bayPc(tempFolder());
       for (const argv of [['add', 'zz-check', other.fingerprint], ['withdraw', 'zz-check'], ['withdraw', 'zz-check', '1']]) {
         const r = await keys(db, ...argv);
         note(r);
@@ -118,7 +131,7 @@ test('E1. add takes only a full fingerprint of the right shape, never a repeat, 
       assert.match(text, new RegExp(`bay bay-4  key 1  check ${pc.check}  made .* withdrawn`));
       assert.ok(!text.includes(fp) && !text.includes(other.fingerprint));
     } finally {
-      for (const d of made) rmSync(d, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
       await c.end();
     }
   });
@@ -148,7 +161,7 @@ test('E2. a key made by the set-up command and enrolled by add is accepted; the 
   await withDatabase(async (db) => {
     const c = await admin(db);
     let run: Running | undefined;
-    const dir = mkdtempSync(join(tmpdir(), 'sim-enrol-test-'));
+    const dir = tempFolder();
     try {
       run = await startHosted(db);
       const first = bayPc(dir);
@@ -174,7 +187,7 @@ test('E2. a key made by the set-up command and enrolled by add is accepted; the 
       assert.equal((await postShots(run.base, 'bay-4', second.key, STREAM_A, 4, copies[3]!.records)).status, 200);
 
       // a wrong enrolment: someone else's key enrolled for bay-5; the owner finds it in list by bay and check value, and withdraws it
-      const stranger = bayPc(mkdtempSync(join(tmpdir(), 'sim-enrol-test-')));
+      const stranger = bayPc(tempFolder());
       assert.equal((await keys(db, 'add', 'bay-5', stranger.fingerprint)).code, 0);
       assert.equal((await getRounds(run.base, 'bay-5', stranger.key)).status, 200, 'the wrong key is in');
       const listed = (await keys(db, 'list')).out.find((l) => l.startsWith('bay bay-5') && l.includes(`check ${stranger.check}`));

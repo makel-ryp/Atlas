@@ -141,9 +141,15 @@ export interface SessionLimits {
   keepaliveIdleS: number;
   keepaliveIntervalS: number;
   keepaliveCount: number;
+  /**
+   * The database's own TCP user timeout for this session (Postgres 12 or later; Linux): a session whose sent bytes are not acknowledged for this long is closed.
+   * It is what lets go of a dead writer that was ACTIVE, blocked in sending it a large answer, to which neither idle timeout applies. Default 15 000 ms.
+   * A database that cannot hold it (a Windows one) takes the setting and reads it back as 0.
+   */
+  tcpUserTimeoutMs: number;
 }
 
-export const DEFAULT_SESSION_LIMITS: SessionLimits = { idleSessionMs: 15_000, idleInTransactionMs: 10_000, keepaliveIdleS: 10, keepaliveIntervalS: 5, keepaliveCount: 3 };
+export const DEFAULT_SESSION_LIMITS: SessionLimits = { idleSessionMs: 15_000, idleInTransactionMs: 10_000, keepaliveIdleS: 10, keepaliveIntervalS: 5, keepaliveCount: 3, tcpUserTimeoutMs: 15_000 };
 
 /** The settings a session of the writer sets on itself, name and value, in the order they are set. */
 export function sessionSettings(l: SessionLimits): Array<[string, string]> {
@@ -151,6 +157,7 @@ export function sessionSettings(l: SessionLimits): Array<[string, string]> {
     ['tcp_keepalives_idle', String(l.keepaliveIdleS)],
     ['tcp_keepalives_interval', String(l.keepaliveIntervalS)],
     ['tcp_keepalives_count', String(l.keepaliveCount)],
+    ['tcp_user_timeout', String(l.tcpUserTimeoutMs)],
     ['idle_in_transaction_session_timeout', String(l.idleInTransactionMs)],
     ['idle_session_timeout', String(l.idleSessionMs)],
   ];

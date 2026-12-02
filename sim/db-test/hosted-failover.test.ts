@@ -1,7 +1,7 @@
 // Hosted server: one writer, and what happens when a commit or the writer connection fails (tests 7 and 8).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { admin, closeAll, copies, expectedView, getRounds, newKey, postCount, postShots, raw, startHosted, STREAM_A, until, withDatabase } from './hosted-helper.js';
+import { admin, closeAll, copies, expectEnd, expectedView, getRounds, newKey, postCount, postShots, raw, startHosted, STREAM_A, until, withDatabase } from './hosted-helper.js';
 
 test('7. a second server on the same database waits: healthz 200, posts and reads 503; when the first ends the second answers what the first held', { timeout: 300_000 }, async () => {
   await withDatabase(async (db) => {
@@ -14,7 +14,8 @@ test('7. a second server on the same database waits: healthz 200, posts and read
       const held = await getRounds(first.base, 'bay-7', key);
 
       second = await startHosted(db, {}, false);
-      await until('the second server to be listening and waiting', () => second!.hosted.state() === 'waiting');
+      // waiting: connected, its session settings taken, and the writer lock not free (a copy waiting like this is healthy: it is what a rollout looks like)
+      await until('the second server to be connected and waiting', () => second!.hosted.state() === 'waiting' && second!.lines.log.some((l) => /connected to the database, waiting for the writer lock/.test(l)));
       assert.equal((await raw(second.base, { path: '/healthz' })).status, 200);
       const p = await postShots(second.base, 'bay-7', key, STREAM_A, 13, copies[12]!.records);
       assert.equal(p.status, 503);
@@ -90,7 +91,9 @@ test('8a. a commit made to fail: 503, the process is told to end, and a read in 
       const after = await getRounds(run.base, 'bay-8', key);
       assert.equal(after.status, 503, 'no read after the failure');
       assert.equal((await postShots(run.base, 'bay-8', key, STREAM_A, 6, copies[5]!.records)).status, 503);
-      assert.equal((await raw(run.base, { path: '/healthz' })).status, 200);
+      expectEnd(run);
+      // F4-r6: a server that is ending is not healthy, though its database answers (this line said 200 before round 6, sitting C)
+      assert.equal((await raw(run.base, { path: '/healthz' })).status, 503);
       await run.hosted.close();
 
       // what the database holds is what was committed: not the failed post
@@ -102,6 +105,7 @@ test('8a. a commit made to fail: 503, the process is told to end, and a read in 
       mode = 'fail-after-commit';
       const unknown = await postShots(run.base, 'bay-8', key, STREAM_A, 6, copies[5]!.records);
       assert.equal(unknown.status, 503);
+      expectEnd(run);
       await until('the process to be told to end again', () => run.exits.length > 0);
       assert.equal((await getRounds(run.base, 'bay-8', key)).status, 503);
       await run.hosted.close();
@@ -131,6 +135,7 @@ test('8b. a lost writer connection: the process is told to end, reads and posts 
       const rows = (await c.query("select pid from pg_locks where locktype = 'advisory' and granted")).rows as Array<{ pid: number }>;
       assert.equal(rows.length, 1, 'one backend holds the writer lock');
       await c.query('select pg_terminate_backend($1)', [rows[0]!.pid]);
+      expectEnd(run);
       await until('the process to be told to end', () => run.exits.length > 0);
       assert.deepEqual(run.exits, [1]);
       assert.equal((await getRounds(run.base, 'bay-8', key)).status, 503);

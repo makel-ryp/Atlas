@@ -70,7 +70,7 @@ export interface HostedOptions {
   postDeadlineMs?: number;
   /** Every other statement of the writer: the lock, the schema, each page of the read-back, the session settings. Default 10 000 ms. */
   queryDeadlineMs?: number;
-  /** How often the idle writer is pinged, and the ping's deadline. Defaults 3000 ms and 2000 ms. */
+  /** How often the idle writer is pinged (default 3000 ms), and the ping's deadline (default: the post's, 5000 ms, so one number names the slow-but-healthy limit). */
   pingEveryMs?: number;
   pingDeadlineMs?: number;
   /** A key lookup's deadline and the health look's deadline. Default 3000 ms each. */
@@ -183,7 +183,7 @@ export function createHosted(options: HostedOptions): Hosted {
   const postMs = options.postDeadlineMs ?? 5000;
   const queryMs = options.queryDeadlineMs ?? 10_000;
   const pingMs = options.pingEveryMs ?? 3000;
-  const pingDeadlineMs = options.pingDeadlineMs ?? 2000;
+  const pingDeadlineMs = options.pingDeadlineMs ?? postMs;
   const lookupMs = options.lookupDeadlineMs ?? 3000;
   const healthDeadlineMs = options.healthDeadlineMs ?? 3000;
   const schemaMs = options.schemaDeadlineMs ?? 15_000;
@@ -211,6 +211,9 @@ export function createHosted(options: HostedOptions): Hosted {
   let liveTimer: NodeJS.Timeout | undefined;
   // What /healthz answers from: whether the last look at the database worked. A timer refreshes it; no request makes a query.
   let dbOk = false;
+  // Whether the writer session's settings have been taken once (the first connect that got through them). Until then /healthz is not 200: below the
+  // Postgres floor the server ends 0.1 s after it starts, and a health check that passed in that window would let a deploy replace a working one.
+  let settingsTaken = false;
   let looking = false;
   let healthTimer: NodeJS.Timeout | undefined;
   let pingTimer: NodeJS.Timeout | undefined;
@@ -502,6 +505,7 @@ export function createHosted(options: HostedOptions): Hosted {
         await w.connect();
         writer = w;
         await applySessionLimits(w, sessionLimits, queryMs);
+        settingsTaken = true;
         await ensureSchema(w, { deadlineMs: schemaMs, queryMs });
         log('hosted: connected to the database, waiting for the writer lock');
       }
@@ -572,7 +576,7 @@ export function createHosted(options: HostedOptions): Hosted {
     if (w === undefined || !holding || state !== 'ready' || pinging || writing || closing) return;
     pinging = true;
     try {
-      await q(w, 'select 1', undefined, pingDeadlineMs, 'the writer ping');
+      await q(w, 'select 1 as writer_ping', undefined, pingDeadlineMs, 'the writer ping');
     } catch (e) {
       fatal('the writer connection did not answer a ping', e);
     } finally {
@@ -728,12 +732,15 @@ export function createHosted(options: HostedOptions): Hosted {
           refuseAndDrain(req, res, 405, { error: 'method_not_allowed' }, { Allow: 'GET' });
           return;
         }
-        if (dbOk) {
+        // 200 only when the last look at the database worked, the writer session's settings have been taken once, and the server is not ending. A copy that
+        // is waiting for the writer lock has taken its settings and is healthy (a rollout looks like that).
+        if (dbOk && settingsTaken && state !== 'ending') {
           status = 200;
           send(res, 200, { ok: true });
         } else {
           status = 503;
-          send(res, 503, { error: 'database_unreachable' });
+          // the word says which: the database did not answer, the server is ending, or it has not yet taken its session settings
+          send(res, 503, { error: !dbOk ? 'database_unreachable' : state === 'ending' ? 'ending' : 'starting' });
         }
         return;
       }

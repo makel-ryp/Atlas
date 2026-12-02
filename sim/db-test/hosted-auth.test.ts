@@ -6,7 +6,7 @@ import net from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { admin, closeAll, copies, enrolKey, getRounds, postCount, postShots, raw, startHosted, STREAM_A, tablesText, urlOf, withDatabase } from './hosted-helper.js';
+import { admin, closeAll, copies, enrolKey, expectEnd, getRounds, postCount, postShots, raw, startHosted, STREAM_A, tablesText, urlOf, withDatabase } from './hosted-helper.js';
 import { fingerprintOf, withdrawKey } from '../hub/src/hosted-db.js';
 import { makeKeyText } from '../cli/bay-key-file.js';
 
@@ -194,6 +194,7 @@ test('10. nothing the server or the command prints holds a key, a fingerprint, t
       },
     });
     let failNext = false;
+    expectEnd(run); // this test makes one commit fail on purpose, and the server then asks to end
     try {
       const mine = copies[0]!.records.map((r) => ({ ...r, PlayerName: uniqueName, UserGuid: uniqueGuid }));
       assert.equal((await postShots(run.base, 'bay-10', key, STREAM_A, 1, mine)).status, 200);

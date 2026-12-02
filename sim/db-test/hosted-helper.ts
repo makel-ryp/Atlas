@@ -1,5 +1,6 @@
 // Shared by the hosted-server tests: a database, a server on port 0 on loopback, keys, and small requests.
 import assert from 'node:assert/strict';
+import { afterEach } from 'node:test';
 import { request } from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,8 +29,33 @@ export interface Running {
   hosted: Hosted;
   base: string;
   lines: Lines;
+  /** The codes the server asked the process to end with (its exit hook). */
   exits: number[];
+  /** Set by a test that means this server to end (expectEnd); every other server must never ask to end. */
+  mayEnd?: boolean;
 }
+
+// Round 6, F10-r6: every database test that does not mean to end its server asserts, when it is over, that the server never asked to end, so a deadline that
+// fires in a test that is about something else is a failure named as such (and not a later assertion that happens to trip).
+const started: Running[] = [];
+
+/** Says that this test means this server to end (a failed commit, a lost connection, a refused setting, a hang): the check below leaves it alone. */
+export function expectEnd(run: Running): void {
+  run.mayEnd = true;
+}
+
+/** Fails, naming the server's own line, for any server that asked to end and was not said to be meant to. */
+export function assertNeverEnded(runs: readonly Running[]): void {
+  for (const r of runs) {
+    if (r.mayEnd === true || r.exits.length === 0) continue;
+    const why = r.lines.warn.filter((l) => /ending|refused the session setting/.test(l)).slice(0, 2).join(' / ');
+    assert.fail(`the server asked to end (exit ${r.exits.join(', ')}) in a test that does not mean to end it: ${why || 'no line'}`);
+  }
+}
+
+afterEach(() => {
+  assertNeverEnded(started.splice(0));
+});
 
 /** Starts a hosted server on port 0, loopback, and waits until it holds the writer lock and has read its posts back. */
 export async function startHosted(db: TestDb, extra: Partial<HostedOptions> = {}, waitReady = true): Promise<Running> {
@@ -53,8 +79,10 @@ export async function startHosted(db: TestDb, extra: Partial<HostedOptions> = {}
     ...extra,
   });
   const a = await hosted.listen();
+  const running: Running = { hosted, base: `http://${a.host}:${a.port}`, lines, exits };
+  started.push(running);
   if (waitReady) await hosted.whenReady();
-  return { hosted, base: `http://${a.host}:${a.port}`, lines, exits };
+  return running;
 }
 
 export async function admin(db: TestDb): Promise<pg.Client> {

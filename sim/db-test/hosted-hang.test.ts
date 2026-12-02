@@ -6,11 +6,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import pg from 'pg';
 import { RoundBook } from '../core/src/index.js';
-import { ensureSchema } from '../hub/src/hosted-db.js';
+import { DEFAULT_SESSION_LIMITS, ensureSchema, sessionSettings } from '../hub/src/hosted-db.js';
 import { runKeys } from '../hub/src/keys-cli.js';
 import type { HostedOptions } from '../hub/src/hosted.js';
 import { startHangProxy, type HangProxy } from './hang-proxy.js';
-import { admin, closeAll, copies, getRounds, newKey, postCount, postShots, raw, startHosted, STREAM_A, until, urlOf, withDatabase, type Running } from './hosted-helper.js';
+import { admin, closeAll, copies, expectEnd, getRounds, newKey, pause, postCount, postShots, raw, startHosted, STREAM_A, until, urlOf, withDatabase, type Running } from './hosted-helper.js';
 import type { TestDb } from './helper.js';
 
 const POST_MS = 1500;
@@ -65,6 +65,7 @@ async function hangAround(kind: 'before' | 'after'): Promise<void> {
     try {
       const key = await newKey(c, 'bay-h');
       first = await startHosted(db, { ...quick, databaseUrl: via(db, proxy) });
+      expectEnd(first);
       for (let i = 0; i < 3; i++) assert.equal((await postShots(first.base, 'bay-h', key, STREAM_A, i + 1, copies[i]!.records)).status, 200);
       assert.equal(await postCount(c), 3);
 
@@ -126,6 +127,7 @@ test('H3. the idle writer is pinged: a hang with no post in flight ends the proc
     let second: Running | undefined;
     try {
       first = await startHosted(db, { ...quick, databaseUrl: via(db, proxy) });
+      expectEnd(first); // it is ended by the hang below, on purpose
       await new Promise((r) => setTimeout(r, 1500)); // several pings, all answered
       assert.deepEqual(first.exits, [], 'a healthy idle writer is not ended');
       assert.equal(first.hosted.state(), 'ready');
@@ -191,17 +193,26 @@ test('H5. the writer session sets its own keepalives and its own timeouts, and t
     let run: Running | undefined;
     let holder: pg.Client | undefined;
     try {
-      run = await startHosted(db, { ...quick, session: { idleSessionMs: 7000, idleInTransactionMs: 6000, keepaliveIdleS: 11, keepaliveIntervalS: 4, keepaliveCount: 5 } });
+      run = await startHosted(db, { ...quick, session: { idleSessionMs: 7000, idleInTransactionMs: 6000, keepaliveIdleS: 11, keepaliveIntervalS: 4, keepaliveCount: 5, tcpUserTimeoutMs: 12_000 } });
       // with nothing set, a server runs with the documented defaults
       const { createHosted } = await import('../hub/src/hosted.js');
       const d = createHosted({ databaseUrl: 'postgres://unused' }).deadlines();
-      assert.deepEqual([d.postDeadlineMs, d.queryDeadlineMs, d.pingEveryMs, d.pingDeadlineMs, d.lookupDeadlineMs, d.healthDeadlineMs, d.schemaDeadlineMs], [5000, 10_000, 3000, 2000, 3000, 3000, 15_000]);
+      assert.deepEqual([d.postDeadlineMs, d.queryDeadlineMs, d.pingEveryMs, d.pingDeadlineMs, d.lookupDeadlineMs, d.healthDeadlineMs, d.schemaDeadlineMs], [5000, 10_000, 3000, 5000, 3000, 3000, 15_000]);
       const s = await run.hosted.writerSettings();
       assert.equal(s.tcp_keepalives_idle, '11');
       assert.equal(s.tcp_keepalives_interval, '4');
       assert.equal(s.tcp_keepalives_count, '5');
       assert.equal(s.idle_in_transaction_session_timeout, '6000');
       assert.equal(s.idle_session_timeout, '7000');
+      // F1-r6: the writer session also asks for tcp_user_timeout (Postgres 12 or later, under the floor), so that a session stuck SENDING to a dead writer is dropped.
+      // It is a Linux setting: whether this database can hold it is asked of the database itself, and the test says plainly which it is.
+      assert.equal(DEFAULT_SESSION_LIMITS.tcpUserTimeoutMs, 15_000, 'the default is 15 s');
+      assert.deepEqual(sessionSettings({ ...DEFAULT_SESSION_LIMITS, tcpUserTimeoutMs: 12_000 }).find(([n]) => n === 'tcp_user_timeout'), ['tcp_user_timeout', '12000'], 'the server asks for it');
+      assert.equal((await c.query("select set_config('tcp_user_timeout', '0', false) as v")).rows[0]!.v, '0');
+      const held = (await c.query("select set_config('tcp_user_timeout', '1000', false) as v")).rows[0]!.v === '1000';
+      assert.equal(s.tcp_user_timeout, held ? '12000' : '0', held ? 'the database holds the setting the writer session asked for' : 'this database cannot hold the setting: it reads back as 0');
+      console.log(`H5: this database ${held ? 'HOLDS' : 'does NOT hold (a Windows database)'} tcp_user_timeout: the writer session read back ${s.tcp_user_timeout}`);
+      await c.query('reset tcp_user_timeout');
       // negative: a plain session of the same database has none of them
       const plain = (await c.query("select name, setting from pg_settings where name in ('idle_in_transaction_session_timeout', 'idle_session_timeout')")).rows as Array<{ name: string; setting: string }>;
       for (const r of plain) assert.equal(r.setting, '0', `${r.name} is off for an ordinary session`);
@@ -252,6 +263,112 @@ test('H6. the key command has deadlines too: a database that stops answering giv
       assert.equal(err2.length, 1);
     } finally {
       await ends(() => c.end(), () => proxy.close());
+    }
+  });
+});
+
+/** A post's records padded to about `bytes`: the shot records of a real copy, repeated, so a post read back at the start is a big page of valid records. */
+function padded(bytes: number): string {
+  const one = copies[0]!.records.slice(0, 1);
+  const unit = JSON.stringify(one).length;
+  return JSON.stringify(Array.from({ length: Math.ceil(bytes / unit) }, () => one[0]));
+}
+
+const TCP_USER_MS = 3000;
+
+test('H7. F1-r6, review 6 case B: a writer that dies while the database is SENDING it a read-back page larger than the socket buffers is let go within the stated time too (where the database holds tcp_user_timeout)', { timeout: 180_000 }, async () => {
+  await withDatabase(async (db) => {
+    const c = await admin(db);
+    const proxy = await startHangProxy(db.port);
+    let first: Running | undefined;
+    let second: Running | undefined;
+    try {
+      // a read-back page the database cannot put into the socket buffers: 60 posts of about 400 KB
+      const big = padded(400_000);
+      for (let i = 1; i <= 60; i++) await c.query('insert into sim_posts (bay, stream, post, records) values ($1, $2, $3, $4)', ['bay-9', 'zzzzzzzzzzzzzzzz', i, big]);
+      const held = (await c.query("select set_config('tcp_user_timeout', '1000', false) as v")).rows[0]!.v === '1000';
+      await c.query('reset tcp_user_timeout');
+
+      // the proxy stops READING both ways when the read-back is asked for, and keeps both sockets open: the database blocks in its send
+      proxy.stallOn('from sim_posts where seq >');
+      const t0 = Date.now();
+      first = await startHosted(db, { ...quick, databaseUrl: via(db, proxy), queryDeadlineMs: 2500, session: { ...quick.session, tcpUserTimeoutMs: TCP_USER_MS } }, false);
+      expectEnd(first); // the read-back's deadline ends it, on purpose
+      await until('the stalled read-back to end the first copy', () => first!.exits.length > 0, 15_000);
+      assert.equal(proxy.fired(), true, 'the proxy stalled when the read-back was asked for');
+      assert.ok(first.lines.warn.some((l) => /could not read the posts back/.test(l)), 'it ended in the read-back');
+      await first.hosted.close();
+      const tDead = Date.now();
+
+      // the premise: the dead writer's session is ACTIVE, waiting to write to a client that no longer reads (neither idle timeout applies to it)
+      const act = (await c.query("select state, wait_event from pg_stat_activity where query like '%from sim_posts where seq >%' and pid <> pg_backend_pid()")).rows as Array<{ state: string; wait_event: string }>;
+      assert.equal(act.length, 1, 'the dead writer\'s session is still there');
+      assert.deepEqual([act[0]!.state, act[0]!.wait_event], ['active', 'ClientWrite'], 'blocked in its send, not idle');
+
+      if (held) {
+        // a second copy takes the writer lock within the stated time: the session's own tcp_user_timeout lets it go
+        second = await startHosted(db, { ...quick, databaseUrl: urlOf(db) }, false);
+        await until('the second copy to hold the writer lock', () => second!.lines.log.some((l) => /holding the writer lock/.test(l)), TCP_USER_MS + 8000);
+        const waited = Date.now() - tDead;
+        assert.ok(waited < TCP_USER_MS + 8000, `the second copy held the lock ${waited} ms after the first ended (limit ${TCP_USER_MS} + 8000)`);
+        await second.hosted.whenReady();
+        console.log(`H7: tcp_user_timeout acted: the second copy took the lock ${waited} ms after the stalled writer died`);
+      } else {
+        // This database (Windows) cannot hold tcp_user_timeout, so nothing here can let the session go: this test then shows only the premise above.
+        // It does not claim the session is released. The deadline to prove it needs a Linux database (the hosted service's).
+        console.log('H7: this database does NOT hold tcp_user_timeout, so only the premise (an active, ClientWrite session) was shown; the release was not and cannot be shown on this PC');
+      }
+    } finally {
+      await ends(() => closeAll(first, second), () => c.end(), () => proxy.close());
+    }
+  });
+});
+
+test('H8. the idle writer is pinged by a ping that never starts while a post is being written or another ping is in flight', { timeout: 120_000 }, async () => {
+  await withDatabase(async (db) => {
+    const proxy = await startHangProxy(db.port);
+    const c = await admin(db);
+    let first: Running | undefined;
+    let second: Running | undefined;
+    try {
+      const key = await newKey(c, 'bay-h');
+      // 1. a post in flight: the commit is held 1.2 s by the test's own hook; pings every 100 ms must stay away for all of it, then go on
+      let inCommit = false;
+      second = await startHosted(db, {
+        ...quick,
+        databaseUrl: via(db, proxy),
+        pingEveryMs: 100,
+        pingDeadlineMs: 5000,
+        postDeadlineMs: 20_000,
+        hooks: {
+          commit: async (client) => {
+            inCommit = true;
+            await pause(1200);
+            await client.query('COMMIT');
+            inCommit = false;
+          },
+        },
+      });
+      await until('pings to be sent while idle', () => proxy.seen('writer_ping') >= 3, 5000);
+      const posting = postShots(second.base, 'bay-h', key, STREAM_A, 1, copies[0]!.records);
+      await until('the commit to be pending', () => inCommit, 5000);
+      const during0 = proxy.seen('writer_ping');
+      await pause(900);
+      assert.equal(proxy.seen('writer_ping'), during0, 'no ping starts while a post is being written');
+      assert.equal((await posting).status, 200);
+      await until('pings to go on after the post', () => proxy.seen('writer_ping') > during0, 3000);
+      await closeAll(second);
+
+      // 2. a ping in flight: with the network hung, the first ping waits for its answer and no second one is sent behind it
+      first = await startHosted(db, { ...quick, databaseUrl: via(db, proxy), pingEveryMs: 100, pingDeadlineMs: 2500 });
+      expectEnd(first); // the hung ping ends it, on purpose
+      await pause(300);
+      const before = proxy.seen('writer_ping');
+      proxy.hang();
+      await pause(1200);
+      assert.ok(proxy.seen('writer_ping') - before <= 1, `at most one ping was sent into the hang, not one every 100 ms (sent ${proxy.seen('writer_ping') - before})`);
+    } finally {
+      await ends(() => closeAll(first, second), () => c.end(), () => proxy.close());
     }
   });
 });

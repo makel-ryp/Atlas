@@ -22,6 +22,14 @@ export interface HangProxy {
   isHung(): boolean;
   /** Hangs once, the next time a chunk sent to the database contains this text. */
   holdOn(text: string, when: 'before' | 'after'): void;
+  /**
+   * Like holdOn('after'), but the proxy then STOPS READING from both sides (it does not drop what arrives, it does not read it), keeping both sockets open and
+   * passing no close on. A database that is sending the program a large answer then blocks in its own send (state active, wait ClientWrite), as on a real
+   * link that stopped acknowledging. Review 6's case B.
+   */
+  stallOn(text: string): void;
+  /** How many chunks sent to the database so far contained this text, counted when they arrive at the proxy (also while hung or stalled). */
+  seen(text: string): number;
   /** Resolves when a holdOn has fired. */
   fired(): boolean;
   conns(): ProxyConn[];
@@ -33,6 +41,8 @@ export async function startHangProxy(targetPort: number): Promise<HangProxy> {
   let hung = false;
   let hold: { text: Buffer; when: 'before' | 'after' } | undefined;
   let didFire = false;
+  let stall: Buffer | undefined;
+  const arrivals: Buffer[] = [];
   let nextId = 1;
   const conns: ProxyConn[] = [];
   const sockets = new Set<net.Socket>();
@@ -47,7 +57,16 @@ export async function startHangProxy(targetPort: number): Promise<HangProxy> {
     upstream.on('error', () => undefined);
 
     client.on('data', (d: Buffer) => {
+      arrivals.push(d);
       if (hung) return;
+      if (stall !== undefined && d.includes(stall)) {
+        stall = undefined;
+        didFire = true;
+        upstream.write(d);
+        hung = true; // no close is passed on from here
+        for (const s of sockets) s.pause();
+        return;
+      }
       if (hold !== undefined && d.includes(hold.text)) {
         const h = hold;
         hold = undefined;
@@ -98,6 +117,14 @@ export async function startHangProxy(targetPort: number): Promise<HangProxy> {
       hung = false;
     },
     isHung: () => hung,
+    stallOn: (text) => {
+      stall = Buffer.from(text, 'latin1');
+      didFire = false;
+    },
+    seen: (text) => {
+      const needle = Buffer.from(text, 'latin1');
+      return arrivals.filter((a) => a.includes(needle)).length;
+    },
     holdOn: (text, when) => {
       hold = { text: Buffer.from(text, 'latin1'), when };
       didFire = false;
