@@ -65,15 +65,21 @@ export function destroyConnection(c: pg.Client | pg.PoolClient): void {
  */
 export function q(c: pg.Client | pg.PoolClient, text: string, values: unknown[] | undefined, ms: number, what = 'a database statement'): Promise<pg.QueryResult> {
   let timer: NodeJS.Timeout | undefined;
+  const late = (): DeadlineError => new DeadlineError(`${what} did not answer within ${Math.round(ms / 100) / 10} s`);
+  // The timer only asks: the deadline is declared one turn of the event loop later (setImmediate), after the loop has read
+  // the sockets, so a process whose loop was blocked past the deadline does not condemn an answer that is already in.
   const guard = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new DeadlineError(`${what} did not answer within ${Math.round(ms / 100) / 10} s`)), ms + 100);
+    timer = setTimeout(() => setImmediate(() => reject(late())), ms);
   });
-  const run = c.query({ text, values, query_timeout: ms } as pg.QueryConfig);
+  // pg's own per-query deadline stays as the backstop, a second later than ours.
+  const run = c.query({ text, values, query_timeout: ms + 1000 } as pg.QueryConfig);
   run.catch(() => undefined);
-  return Promise.race([run, guard]).catch((e: unknown) => {
-    if (e instanceof Error && e.message === 'Query read timeout') throw new DeadlineError(`${what} did not answer within ${Math.round(ms / 100) / 10} s`);
-    throw e;
-  }).finally(() => clearTimeout(timer));
+  return Promise.race([run, guard])
+    .catch((e: unknown) => {
+      if (e instanceof Error && e.message === 'Query read timeout') throw late();
+      throw e;
+    })
+    .finally(() => clearTimeout(timer));
 }
 
 export interface SchemaOptions {

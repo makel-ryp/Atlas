@@ -112,7 +112,7 @@ export interface Hosted {
   /** The settings the writer's own session holds now, read from the database on that session. For the tests. */
   writerSettings(): Promise<Record<string, string>>;
   /** The numbers this server runs with, for the report and the tests. */
-  limits(): { maxBodyBytes: number; maxKeyLookups: number; healthEveryMs: number; headersTimeoutMs: number; requestTimeoutMs: number; keepAliveTimeoutMs: number };
+  limits(): { maxBodyBytes: number; maxKeyLookups: number; healthEveryMs: number; headersTimeoutMs: number; requestTimeoutMs: number; keepAliveTimeoutMs: number; postDeadlineMs: number; queryDeadlineMs: number; pingEveryMs: number; pingDeadlineMs: number; lookupDeadlineMs: number; healthDeadlineMs: number; schemaDeadlineMs: number };
 }
 
 class BodyTooLarge extends Error {}
@@ -259,11 +259,11 @@ export function createHosted(options: HostedOptions): Hosted {
     })();
     work.catch(() => undefined);
     const guard = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
+      timer = setTimeout(() => setImmediate(() => {
         timedOut = true;
         if (held !== undefined) burn(held);
         reject(new DeadlineError(`${what} did not answer within ${Math.round(ms / 100) / 10} s`));
-      }, ms + 200);
+      }), ms + 200);
     });
     try {
       return await Promise.race([work, guard]);
@@ -545,7 +545,7 @@ export function createHosted(options: HostedOptions): Hosted {
     body.catch(() => undefined);
     let timer: NodeJS.Timeout | undefined;
     const guard = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new DeadlineError(`the post write did not finish within ${Math.round(postMs / 100) / 10} s`)), postMs);
+      timer = setTimeout(() => setImmediate(() => reject(new DeadlineError(`the post write did not finish within ${Math.round(postMs / 100) / 10} s`))), postMs);
     });
     try {
       await Promise.race([body, guard]);
@@ -879,7 +879,7 @@ export function createHosted(options: HostedOptions): Hosted {
     address: () => bound,
     lanes: () => ({ main: maxLookups, small: maxUnknown }),
     liveFingerprints: () => [...live],
-    limits: () => ({ maxBodyBytes: limit, maxKeyLookups: maxLookups, healthEveryMs: healthMs, headersTimeoutMs, requestTimeoutMs, keepAliveTimeoutMs }),
+    limits: () => ({ maxBodyBytes: limit, maxKeyLookups: maxLookups, healthEveryMs: healthMs, headersTimeoutMs, requestTimeoutMs, keepAliveTimeoutMs, postDeadlineMs: postMs, queryDeadlineMs: queryMs, pingEveryMs: pingMs, pingDeadlineMs, lookupDeadlineMs: lookupMs, healthDeadlineMs, schemaDeadlineMs: schemaMs }),
     state: () => state,
     activePosts: () => activePosts,
     async writerSettings() {

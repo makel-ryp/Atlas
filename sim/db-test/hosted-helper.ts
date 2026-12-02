@@ -39,6 +39,13 @@ export async function startHosted(db: TestDb, extra: Partial<HostedOptions> = {}
     port: 0,
     host: '127.0.0.1',
     lockRetryMs: 25,
+    // The deadlines are generous here: these tests are about other things, and a loaded PC (a database starting a backend, a
+    // blocked event loop) must not end a server for being slow. hosted-hang.test.ts sets small ones and tests them.
+    postDeadlineMs: 30_000,
+    queryDeadlineMs: 30_000,
+    pingDeadlineMs: 15_000,
+    lookupDeadlineMs: 15_000,
+    healthDeadlineMs: 15_000,
     log: (l) => lines.log.push(l),
     warn: (l) => lines.warn.push(l),
     exit: (code) => exits.push(code),
