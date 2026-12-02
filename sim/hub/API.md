@@ -228,8 +228,7 @@ had not. A post is never answered `200` before its commit is known.
 **When a dead writer's lock is let go.** The writer sets, on its own database session: `tcp_keepalives_idle` 10,
 `tcp_keepalives_interval` 5, `tcp_keepalives_count` 3, `idle_in_transaction_session_timeout` 10000 (ms),
 `idle_session_timeout` 15000 (ms) and `tcp_user_timeout` 15000 (ms) (Postgres 12 or later; a Linux setting: a Windows database reads it back as 0). Postgres ends a dead writer's session, and with it the advisory lock, within **15
-seconds** (10 seconds if the writer died inside a transaction; 25 seconds by keepalives alone, for a peer that no longer
-answers at all), and a second copy takes the lock at its next try, every 2 seconds: **within 20 seconds** of the writer
+seconds** (10 seconds if the writer died inside a transaction; the keepalives alone would take 25 seconds, which is the case of a peer that stops answering altogether on a database where `tcp_user_timeout` does not act, and not a case outside the 20 seconds below, because an idle session is ended at 15 seconds by `idle_session_timeout` anyway), and a second copy takes the lock at its next try, every 2 seconds: **within 20 seconds** of the writer
 last answering, for an idle, an idle-in-transaction and an active session (an active one is a writer that died while the database was sending it a large answer; only `tcp_user_timeout` ends that one: the session is closed when what it sent is not acknowledged for 15 seconds).
 
 **Postgres 14 or later.** The writer sets `idle_session_timeout`, which older versions do not have. A database that refuses a session setting is not a passing trouble: the server prints `hosted: the database refused the session setting idle_session_timeout; this server needs Postgres 14 or later` (the setting and the floor, never the address) and ends with exit code 1. The deploy never turns healthy; a platform restart policy starts it again and the same line shows again.

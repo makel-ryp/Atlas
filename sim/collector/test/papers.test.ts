@@ -364,3 +364,36 @@ test('P13. round 6, sitting C: the papers say the let-go time for an idle, an id
   assert.equal(replacing.includes('so the bay is never without one'), false, 'the untrue claim is gone');
   assert.ok(replacing.includes('the old key then lives only in the running program'), 'what is true once the file is replaced');
 });
+
+test('P14. round 6, sitting D: the zip comes from the branch forge-port (and how to tell the copy is right); a fingerprint is enrolled once for good, and the next step is a new key; "25 s by keepalives alone" says which case it is', () => {
+  const RF = flat(RAILWAY);
+  const HUBF = flat(HUB);
+  const APIF = flat(API);
+  // item 2: the zip is of the branch that has sim/
+  const a = RF.slice(RF.indexOf('**a. Get the bay PC ready.**'), RF.indexOf('**b. Make the key, on the bay PC.**'));
+  assert.ok(a.length > 300, 'step 7a was found');
+  const sw = a.indexOf('switch the page to the branch `forge-port`');
+  assert.ok(sw >= 0, '7a says to switch the page to the branch forge-port');
+  assert.ok(a.indexOf('Download ZIP') > sw, 'and does so before Download ZIP');
+  assert.ok(a.includes('the default branch has no `sim` folder'), '7a says why');
+  assert.ok(a.includes('the unpacked folder has a `sim` folder') && a.includes('the root `package.json` names `sim:bay-key`'), '7a says how to tell the copy is the right one');
+  // item 3: a fingerprint is enrolled once for good, in 7d and in the wrong-enrolment paragraph, with the next step
+  const d = RF.slice(RF.indexOf('**d. Enrol it, on your own computer.**'), RF.indexOf('**e. Check the check value.**'));
+  const wrong = RF.slice(RF.indexOf('**A wrong enrolment is undone by `withdraw`.**'), RF.indexOf('**Replacing a key**'));
+  for (const [name, text] of [['step 7d', d], ['the wrong-enrolment paragraph', wrong]] as const) {
+    assert.ok(text.length > 200, `${name} was found`);
+    assert.ok(text.includes('a fingerprint is enrolled once, for good') || text.includes('A fingerprint is enrolled once, for good'), `${name}: enrolled once for good`);
+    assert.ok(text.includes('a withdrawn key counts too'), `${name}: a withdrawn key counts too`);
+    assert.ok(text.includes('make a new key on the bay PC with `npm run sim:bay-key`'), `${name}: the next step starts with a new key`);
+    assert.ok(text.includes('compare its full fingerprint') && text.includes('`add` that one'), `${name}: compare it, then add it`);
+  }
+  // the code's own line says the same words (no fingerprint in it)
+  const db = read('../../hub/src/hosted-db.ts');
+  assert.ok(db.includes('a withdrawn key counts too') && db.includes('make a new key on the bay PC with npm run sim:bay-key'), 'the refusal line in the code');
+  // item 7: the keepalives-alone figure says which case it is, in API.md and the hub README
+  for (const [name, paper] of [['API.md', APIF], ['the hub README', HUBF]] as const) {
+    assert.ok(paper.includes('25 s') || paper.includes('25 seconds'), `${name} still gives the figure`);
+    assert.ok(paper.includes('a peer that stops answering altogether on a database where `tcp_user_timeout` does not act'), `${name}: which case the 25 seconds is`);
+    assert.ok(paper.includes('not a case outside the 20 seconds'), `${name}: it is not a case outside the 20 seconds`);
+  }
+});

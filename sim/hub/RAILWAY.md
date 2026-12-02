@@ -135,7 +135,7 @@ it in one file; you enrol only the key's fingerprint, from your own computer, so
 **a. Get the bay PC ready.** It needs Node 22.12 or later (`node -v` in a Command Prompt shows the version; it must
 say `v22.12` or a later number) and a copy of this repository in a folder of your choice (this page calls it
 `<the copy>`; `cd /d <the copy>` takes a Command Prompt there). **The copy comes by zip download only:** on your own computer, signed in to GitHub as
-yourself, download the repository's zip from its page and carry the file to the bay PC (a memory stick, for example), and unpack it there.
+yourself, open the repository's page and **switch the page to the branch `forge-port`** (the branch list at the top left of the file list) **before** you choose Code and Download ZIP: the default branch has no `sim` folder, and `npm run sim:bay-key` would then answer that the script is missing. Carry the file to the bay PC (a memory stick, for example) and unpack it there. **To tell the copy is the right one:** the unpacked folder has a `sim` folder, and the root `package.json` names `sim:bay-key`.
 Do not use `git clone` on the bay PC and do not sign in to GitHub there: a clone keeps a sign-in in the Windows
 Credential Manager, and a sign-in on the bay PC is exactly what this route avoids. The zip keeps nothing. In
 `<the copy>`, once, and again after the copy is updated:
@@ -176,6 +176,7 @@ npm run keys -- withdraw <bay> [<number>]
 `<bay>` is 1 to 32 lower-case letters, digits and hyphens. `add` takes only a full fingerprint (exactly 64 hexadecimal characters); it refuses one that is
 too short, too long or not hexadecimal, one that is already enrolled (for any bay), and the bay name `zz-check`, which only the readiness check may hold a key for. It prints the bay, the key
 number and the check value, never more: `key <n> enrolled for bay <bay>, check value <8 characters>.` The server keeps only fingerprints, so a lost key is withdrawn and a new one made on the bay PC.
+**A fingerprint is enrolled once, for good:** a withdrawn key counts too, so if you `add` a fingerprint for the wrong bay and withdraw it, `add <the right bay> <the same fingerprint>` is refused as well (the line says so, and never shows the fingerprint). The next step is to make a new key on the bay PC with `npm run sim:bay-key`, carry and compare its full fingerprint, and `add` that one.
 A bay can hold two live keys, so a new key can be in use before the old one is withdrawn; with two, `withdraw` needs the number from `list`. A withdrawn key is refused from the
 next request on, with no restart. (`npm run keys -- make` was removed: the key command makes no key and prints none; the set-up command makes keys that begin with a letter or a digit, so they are plain to type, and a server takes a key that begins with `-` or `_` all the same.)
 
@@ -188,6 +189,7 @@ it is 32 bits of a one-way hash of a 256-bit random key, so it neither opens the
 **A wrong enrolment is undone by `withdraw`.** If the fingerprint you enrolled was not that bay's (a wrong bay name, a swapped fingerprint), find the key in `npm run keys -- list`
 by its bay and its check value, and run `npm run keys -- withdraw <bay> <number>` with that number. A key that is withdrawn is refused from its next request.
 A `401` from the readiness check or from the bay program only shows that the real bay's key was refused; it does not undo the enrolment of a wrong key, so compare before you enrol.
+**A fingerprint is enrolled once, for good, and a withdrawn key counts too:** `add <the right bay> <the same fingerprint>` is refused after the withdrawal. The next step is to make a new key on the bay PC with `npm run sim:bay-key`, carry and compare its full fingerprint, and `add` that one.
 
 **Replacing a key** (a key that may have been seen, or a new bay PC): on the bay PC run `npm run sim:bay-key` again (it replaces the file; the running program
 keeps the old key in memory until it is restarted); carry the new fingerprint and `add` it as above (the bay then has two live keys, both work); stop and start the

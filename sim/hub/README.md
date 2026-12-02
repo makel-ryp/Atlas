@@ -87,8 +87,8 @@ With neither set, the hub above starts as it always did.
     settings) have 10 seconds each. **The schema lock is a try-loop**: it is asked for every 50 ms for up to 15 seconds,
     then the start gives up with a plain line and tries again; it is never waited for without end.
   - **The database's own limits on the writer's session**, set by the writer on its own session when it connects:
-    `tcp_keepalives_idle` 10 s, `tcp_keepalives_interval` 5 s, `tcp_keepalives_count` 3 (a dead peer is dropped after
-    10 + 3 x 5 = 25 s), `idle_in_transaction_session_timeout` 10 s, `idle_session_timeout` 15 s and `tcp_user_timeout` 15 s. The last two are
+    `tcp_keepalives_idle` 10 s, `tcp_keepalives_interval` 5 s, `tcp_keepalives_count` 3 (by the keepalives alone a dead peer is dropped after
+    10 + 3 x 5 = 25 s: that is the case of a peer that stops answering altogether on a database where `tcp_user_timeout` does not act, and not a case outside the 20 seconds below, because an idle session is ended at 15 s by `idle_session_timeout` anyway), `idle_in_transaction_session_timeout` 10 s, `idle_session_timeout` 15 s and `tcp_user_timeout` 15 s. The last two are
     not in the reviewer's list: the keepalives cannot act while the other end still answers them (a proxy that keeps the
     socket open), but a writer that no longer pings is idle, and the database ends an idle session of 15 s; and a writer that died while the database was
     SENDING it a large answer (a read-back page that does not fit the socket buffers) is not idle but active, blocked in its send, and only `tcp_user_timeout` ends it: the
