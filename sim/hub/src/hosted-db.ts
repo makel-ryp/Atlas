@@ -275,6 +275,16 @@ export async function enrolCheckKey(c: pg.Client, fingerprint: string, ms: numbe
   await q(c, 'insert into sim_keys (bay, fingerprint) values ($1, $2)', [CHECK_BAY, fingerprint], ms, 'enrolling the check key');
 }
 
+/**
+ * For the readiness check only: puts the check key's fingerprint into the table ALREADY WITHDRAWN, if it is not there yet. A fingerprint is stored once (unique), so an
+ * enrol of the same key that is still in flight, or whose answer was lost, and that reaches the table after this, is refused by the table itself (23505) and
+ * cannot make a live key; one that got there first is a row this does nothing to, and the withdrawal after it takes care of. This is what makes the confirmation
+ * "no key for the reserved bay is live" impossible to outrun by an enrol that commits later. It holds only the fingerprint, and prints nothing.
+ */
+export async function shutCheckKey(c: pg.Client, fingerprint: string, ms: number): Promise<void> {
+  await q(c, 'insert into sim_keys (bay, fingerprint, withdrawn) values ($1, $2, now()) on conflict (fingerprint) do nothing', [CHECK_BAY, fingerprint], ms, 'shutting the check key');
+}
+
 /** For the readiness check only: withdraws every live key of the reserved bay (its own, and any left by a check that died). Returns how many. */
 export async function withdrawCheckKeys(c: pg.Client, ms: number): Promise<number> {
   const r = await q(c, 'update sim_keys set withdrawn = now() where bay = $1 and withdrawn is null', [CHECK_BAY], ms, 'withdrawing the check key');

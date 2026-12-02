@@ -4,7 +4,7 @@
 // It never prints the key or a fingerprint, never touches a real bay's stream, never follows a redirect, and has a deadline on every wait.
 import { randomBytes } from 'node:crypto';
 import pg from 'pg';
-import { CHECK_BAY, destroyConnection, enrolCheckKey, ensureSchema, fingerprintOf, liveCheckKeys, withdrawCheckKeys } from './hosted-db.js';
+import { CHECK_BAY, destroyConnection, enrolCheckKey, ensureSchema, fingerprintOf, liveCheckKeys, shutCheckKey, withdrawCheckKeys } from './hosted-db.js';
 
 export interface CheckOptions {
   /** Ends the check early (the owner pressed Ctrl+C): the key is still withdrawn. */
@@ -20,6 +20,11 @@ export interface CheckOptions {
    * ('does-nothing'), so a pass cannot rest on the statement not throwing: only reading the table after it shows whether the key is gone.
    */
   injectWithdrawal?: 'fails' | 'does-nothing';
+  /**
+   * For the tests: replaces the enrol of the test key. It is told the key's fingerprint (a test value) and the real enrol to run, and decides what happens: it may
+   * never run it and never answer (the enrol is lost), run it and never answer (committed, the answer lost), or leave it for the test to make later.
+   */
+  hooks?: { enrol?: (fingerprint: string, send: () => Promise<void>) => Promise<void> };
 }
 
 /**
@@ -85,7 +90,9 @@ export async function runCheck(argv: readonly string[], env: NodeJS.ProcessEnv, 
 
   let client: pg.Client | undefined;
   let result: { code: number; line: string; to: 'out' | 'err' } | undefined;
+  // True from the moment the enrol is ATTEMPTED: an enrol whose outcome is not known (its answer lost, or the check stopped while it was in flight) counts as enrolled.
   let enrolled = false;
+  let checkFingerprint: string | undefined;
   let after: string | undefined; // a second line, printed after the result line
   const whole = new AbortController();
   const timer = setTimeout(() => whole.abort(), totalMs);
@@ -105,8 +112,12 @@ export async function runCheck(argv: readonly string[], env: NodeJS.ProcessEnv, 
     await withdrawCheckKeys(c, queryMs);
     const key = randomBytes(32).toString('base64url').replace(/^[^A-Za-z0-9]/, 'k');
     if (stopped()) throw new Fail('stopped', 'the check was stopped');
-    await enrolCheckKey(c, fingerprintOf(key), queryMs);
+    const fp = fingerprintOf(key);
+    checkFingerprint = fp;
     enrolled = true;
+    const send = (): Promise<void> => enrolCheckKey(c, fp, queryMs);
+    if (options.hooks?.enrol) await options.hooks.enrol(fp, send);
+    else await send();
     const token = randomBytes(4).toString('hex');
     const stream = randomBytes(16).toString('hex');
     const base = `${origin}/v1/bays/${CHECK_BAY}`;
@@ -143,6 +154,7 @@ export async function runCheck(argv: readonly string[], env: NodeJS.ProcessEnv, 
     // The key is withdrawn in every ending, on a connection of its own if the first one is not to be trusted.
     if (enrolled || client !== undefined) {
       // Withdrawn means CONFIRMED: after the withdrawal, the table is read, and no key for the reserved bay is live. A statement that did not throw proves nothing.
+      // An enrol whose outcome is not known cannot outrun this: its fingerprint is shut in the table first (shutCheckKey), so a late enrol is refused by the table.
       let confirmed = false;
       for (let attempt = 0; attempt < 2 && !confirmed; attempt++) {
         const w = new pg.Client({ connectionString: url, connectionTimeoutMillis: connectMs, query_timeout: queryMs });
@@ -150,7 +162,12 @@ export async function runCheck(argv: readonly string[], env: NodeJS.ProcessEnv, 
         try {
           await w.connect();
           if (options.injectWithdrawal === 'fails') throw new Error('injected');
-          if (options.injectWithdrawal !== 'does-nothing') await withdrawCheckKeys(w, queryMs);
+          if (options.injectWithdrawal !== 'does-nothing') {
+            // First the fingerprint is put in the table already withdrawn (so an enrol that is still on its way, or whose answer was lost, can no longer make a live
+            // key: the table refuses a second row for it), then every live key of the bay is withdrawn, then the table is read.
+            if (checkFingerprint !== undefined) await shutCheckKey(w, checkFingerprint, queryMs);
+            await withdrawCheckKeys(w, queryMs);
+          }
           confirmed = (await liveCheckKeys(w, queryMs)) === 0;
         } catch {
           // tried again once

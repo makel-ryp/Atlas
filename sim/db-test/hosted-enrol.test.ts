@@ -439,4 +439,73 @@ test('E8. the check passes only when its test key is CONFIRMED withdrawn (the ta
   });
 });
 
+// ---- round 7, sitting B (review 7, finding 5): an enrol whose outcome is not known counts as enrolled, and the confirmation cannot be outrun by it ----
+test('E9. an enrol whose answer is lost counts as enrolled: it can never leave a live key behind the check (the table refuses it after the withdrawal), and when the withdrawal cannot be confirmed the line says so', { timeout: 300_000 }, async () => {
+  await withDatabase(async (db) => {
+    const c = await admin(db);
+    let first: Running | undefined;
+    try {
+      first = await startHosted(db);
+      const env = { SIM_HUB_DATABASE_URL: urlOf(db) };
+      const lateEnrol = (fp: string): Promise<unknown> => c.query("insert into sim_keys (bay, fingerprint) values ('zz-check', $1)", [fp]);
+      const clean = (lines: string[]): void => {
+        for (const l of lines) assert.ok(!/[0-9a-f]{64}/.test(l) && !/[A-Za-z0-9_-]{43}/.test(l), `a line holds a key or a fingerprint: ${l}`);
+      };
+
+      // (a) the enrol is lost on its way and reaches the table only AFTER the check has withdrawn and read: the table refuses it, no key is ever live
+      let fpA = '';
+      const errA: string[] = [];
+      const codeA = await runCheck([first.base], env, () => undefined, (l) => errA.push(l), {
+        totalMs: 1500,
+        hooks: { enrol: async (fp) => { fpA = fp; await new Promise<void>(() => undefined); } },
+      });
+      assert.equal(codeA, 1, 'a check whose enrol never answered is not a pass');
+      assert.equal(errA.length, 1, errA.join(' / '));
+      assert.match(errA[0]!, /^check failed \(timeout\): /);
+      assert.equal(await liveCheckKeys(c), 0, 'confirmed: no key is live when the check ends');
+      assert.match(fpA, /^[0-9a-f]{64}$/);
+      await assert.rejects(() => lateEnrol(fpA), (e: { code?: string }) => e.code === '23505', 'the late enrol is refused by the table');
+      assert.equal(await liveCheckKeys(c), 0, 'and no key is live after it either');
+      clean(errA);
+
+      // (b) the enrol was committed and its answer lost: the withdrawal takes it
+      const errB: string[] = [];
+      const codeB = await runCheck([first.base], env, () => undefined, (l) => errB.push(l), {
+        totalMs: 1500,
+        hooks: { enrol: async (_fp, send) => { await send(); await new Promise<void>(() => undefined); } },
+      });
+      assert.equal(codeB, 1);
+      assert.equal(errB.length, 1, errB.join(' / '));
+      assert.equal(await liveCheckKeys(c), 0, 'the committed key was withdrawn and read as withdrawn');
+      clean(errB);
+
+      // (c) the enrol is lost AND the withdrawal cannot be confirmed: an enrol whose outcome is unknown counts as enrolled, so the line about the key is said,
+      // and it is true: the late enrol makes a live key, which the next check withdraws at its start
+      let fpC = '';
+      const errC: string[] = [];
+      const codeC = await runCheck([first.base], env, () => undefined, (l) => errC.push(l), {
+        totalMs: 1500,
+        injectWithdrawal: 'fails',
+        hooks: { enrol: async (fp) => { fpC = fp; await new Promise<void>(() => undefined); } },
+      });
+      assert.equal(codeC, 1);
+      assert.equal(errC.length, 2, errC.join(' / '));
+      assert.match(errC[0]!, /^check failed \(timeout\): /);
+      assert.match(errC[1]!, /^the test key may still be live /);
+      clean(errC);
+      await lateEnrol(fpC);
+      assert.equal(await liveCheckKeys(c), 1, 'the line was true: the enrol that was in flight made a live key');
+
+      // the next check withdraws it at its start and passes only when none is live at its end
+      const out2: string[] = [];
+      assert.equal(await runCheck([first.base], env, (l) => out2.push(l), () => undefined), 0);
+      assert.deepEqual(out2, ['writer ready: a test shot was committed and read back']);
+      assert.equal(await liveCheckKeys(c), 0, 'the next check leaves no live key');
+    } finally {
+      await closeAll(first);
+      await c.end();
+    }
+  });
+});
+
 void STREAM_C;
