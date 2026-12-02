@@ -235,6 +235,16 @@ a wait).
   `EPERM`) is the line `The data folder cannot be locked (<code>); check the folder set by
   SIM_COLLECTOR_DATA.` Any other error (not `EPERM`, `EBUSY` or `EEXIST`) in making the folder, in
   making the lock or the takeover file, or in reading the lock gets that line at once.
+- **If `try again in a moment` comes back every time**, after three tries a minute apart, and no copy
+  of this program is running (no other window of it is open, and Task Manager shows none), it is not
+  another copy: something else is in the way, most often a `collector.lock` left read-only (Explorer's
+  "Read-only" applied to the data folder and its files does this). Stop trying again. Move
+  `collector.lock`, and `collector.lock.takeover` if it is there, out of the data folder, and start
+  again. The program cannot tell this case from another copy still starting, so its line does not say this.
+- **After the disk was full**, a refused start can leave an empty `collector.lock`. Once space is free,
+  the next start waits 2 seconds and says `collector.lock is not a lock this program wrote`: do what
+  that line says (if no copy of the program is running, move that file out of the data folder and start
+  again). Nothing was lost.
 - The lock covers a data folder, not the GSPro file. Two copies each with **its own** data folder are
   not stopped by it, and each posts every shot. Against the hosted server the second stream's first
   post replaces the first's as the one the server knows, and the first copy is refused with a `409` at
