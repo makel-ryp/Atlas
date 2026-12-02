@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { createCollector, CollectorError, checkBay, MAX_POST_BYTES, postTimeoutMs, type PostFn } from '../src/collector.js';
 import { takeFolderLock } from '../src/folder-lock.js';
 import { createHosted, HOSTED_MAX_BODY_BYTES } from '../../hub/src/hosted.js';
+import { DEFAULT_SESSION_LIMITS } from '../../hub/src/hosted-db.js';
 import { MAX_BODY_BYTES } from '../../hub/src/server.js';
 import { copies, removeTemps, tempDir } from './helpers.js';
 
@@ -396,4 +397,65 @@ test('P14. round 6, sitting D: the zip comes from the branch forge-port (and how
     assert.ok(paper.includes('a peer that stops answering altogether on a database where `tcp_user_timeout` does not act'), `${name}: which case the 25 seconds is`);
     assert.ok(paper.includes('not a case outside the 20 seconds'), `${name}: it is not a case outside the 20 seconds`);
   }
+});
+
+test('P15. round 7: the papers give the database\'s own deadline for a running or waiting writer statement, the bound of every case, what was shown where (and what was not), the first-deploy handoff check, and the check that passes only when its key is confirmed withdrawn', () => {
+  const RF = flat(RAILWAY);
+  const HUBF = flat(HUB);
+  const APIF = flat(API);
+  const L = DEFAULT_SESSION_LIMITS;
+  const sec = (ms: number): number => ms / 1000;
+  const code = flat(read('../../hub/src/check-cli.ts'));
+  const hosted = flat(read('../../hub/src/hosted.ts'));
+
+  // item 1: the settings, with the values the server really runs with (read from the code's defaults)
+  assert.deepEqual([L.statementMs, L.lockMs, L.connectionCheckMs, L.idleSessionMs], [5000, 3000, 2000, 12_000], 'the defaults the papers describe');
+  for (const [name, paper] of [['RAILWAY.md', RF], ['the hub README', HUBF]] as const) {
+    assert.ok(paper.includes(`\`statement_timeout\` ${sec(L.statementMs)} s`), `${name}: statement_timeout`);
+    assert.ok(paper.includes(`\`lock_timeout\` ${sec(L.lockMs)} s`), `${name}: lock_timeout`);
+    assert.ok(paper.includes(`\`client_connection_check_interval\` ${sec(L.connectionCheckMs)} s`), `${name}: client_connection_check_interval`);
+    assert.ok(paper.includes(`\`idle_session_timeout\` ${sec(L.idleSessionMs)} s`), `${name}: idle_session_timeout is the number the code has`);
+  }
+  assert.ok(APIF.includes(`\`statement_timeout\` ${L.statementMs} (ms)`) && APIF.includes(`\`lock_timeout\` ${L.lockMs} (ms)`) && APIF.includes(`\`client_connection_check_interval\` ${L.connectionCheckMs} (ms)`) && APIF.includes(`\`idle_session_timeout\` ${L.idleSessionMs} (ms)`), 'API.md gives the values in ms');
+  for (const [name, paper] of [['RAILWAY.md', RF], ['the hub README', HUBF], ['API.md', APIF]] as const) {
+    assert.equal(/idle_session_timeout` 15(000)?( s| \(ms\))/.test(paper), false, `${name}: no paper still gives idle_session_timeout as 15 s`);
+    assert.ok(paper.includes('a statement still running or waiting inside the database'), `${name}: the case the reviewer named`);
+    assert.ok(paper.includes('within 20 seconds in every case below (the longest is 19)'), `${name}: the claim, scoped to the cases below, with the longest`);
+    // item 2: what was shown where, and what was not
+    assert.ok(paper.includes('a Windows database') && paper.includes('tests H11, H12 and H13'), `${name}: what was shown on this PC's Windows database, and by which tests`);
+    assert.ok(paper.includes('was not run on Linux or on Railway'), `${name}: what was not shown`);
+  }
+  // the sums, each the settings' arithmetic with the second copy's next try (every 2 s): 14, 12, 17, 17 and 19 seconds
+  const sums = [L.idleSessionMs, L.idleInTransactionMs, L.tcpUserTimeoutMs, L.statementMs + L.idleInTransactionMs, L.statementMs + L.idleSessionMs].map((ms) => sec(ms + 2000));
+  assert.deepEqual(sums, [14, 12, 17, 17, 19]);
+  for (const v of new Set(sums)) assert.ok(APIF.includes(`| ${v} s |`), `API.md's table gives ${v} s`);
+  assert.ok(APIF.includes('the aborted transaction') && HUBF.includes('the aborted transaction') && RF.includes('the aborted transaction'), 'the aborted-transaction tail is counted in the sum');
+  // the optional setting: never a floor, never claimed to act where the database cannot hold it
+  for (const [name, paper] of [['RAILWAY.md', RF], ['the hub README', HUBF], ['API.md', APIF]] as const) {
+    assert.ok(paper.includes('refuses any value but 0') || paper.includes('refuses every value but 0'), `${name}: what a Windows database does with client_connection_check_interval`);
+    assert.ok(paper.includes('runs without it'), `${name}: the server runs without it, and says so`);
+  }
+  assert.ok(hosted.includes('hosted: session limits: tcp_user_timeout') && RF.includes('hosted: session limits: tcp_user_timeout'), 'the deploy log line the owner reads is the code\'s own');
+
+  // item 2: the owner's first-deploy handoff check, in plain steps, with what it proves and what it does not
+  const h = RF.slice(RF.indexOf('**The handoff check'), RF.indexOf('## 8.'));
+  assert.ok(h.length > 1500, 'the handoff check was found');
+  assert.ok(h.includes('Deploy Latest Commit') && h.includes('`npm run check -- https://<the generated domain>`'), 'what the owner does');
+  assert.ok(h.includes('time') && h.includes('seconds'), 'what he times');
+  assert.ok(/A pass is/.test(h) && /A fail is/.test(h), 'a pass and a fail');
+  assert.ok(h.includes('What it proves') && h.includes('What it does not prove'), 'what it proves and what it does not');
+  assert.ok(h.includes('a redeploy ends the old copy cleanly, which is not a dead writer'), 'a redeploy is not a dead writer');
+  assert.ok(h.toLowerCase().includes('nothing on railway can make a dead writer'), 'and no step there can make one');
+  assert.ok(RF.includes('the handoff check in step 7'), 'step 5 points to it');
+
+  // item 4 (P3): a pass means the key is confirmed withdrawn; otherwise exit 1 with the line and the step
+  assert.ok(code.includes('the test key may still be live (it opens only the reserved test bay ${CHECK_BAY}, nothing else): run npm run check again once the database answers'), 'the code\'s line');
+  assert.ok(code.includes('check failed (test key not withdrawn)'));
+  for (const [name, paper] of [['RAILWAY.md', RF], ['the hub README', HUBF], ['API.md', APIF]] as const) {
+    assert.ok(paper.includes('passes only when its test key is confirmed withdrawn'), `${name}: the pass means the key is confirmed withdrawn`);
+    assert.ok(paper.includes('check failed (test key not withdrawn)'), `${name}: the line's status`);
+    assert.ok(paper.includes('the test key may still be live') && paper.includes('run `npm run check` again'), `${name}: the line and the step`);
+    assert.ok(paper.includes('reads `sim_keys`'), `${name}: confirmed by reading the table, not by a statement that did not throw`);
+  }
+  assert.ok(RF.includes('the next check withdraws it at its start'), 'RAILWAY.md: the step is the next check');
 });

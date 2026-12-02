@@ -129,6 +129,7 @@ with a fixed word that never carries anything from the request.
 **The key.** Every address except `/healthz` needs `Authorization: Bearer <key>`. A key belongs to one
 bay. It is made on the bay PC (`npm run sim:bay-key`, which never shows it) and only its SHA-256 fingerprint is enrolled, by the owner, with `npm run keys -- add <bay> <fingerprint>`
 (`list` shows the first 8 characters of each fingerprint, the check value, which is not a credential; the bay name `zz-check` is reserved for the readiness check, `npm run check -- https://<domain>`).
+The readiness check passes only when its test key is confirmed withdrawn: after it withdraws the key it reads `sim_keys` and finds no live key for `zz-check` (a withdrawal that did not throw proves nothing). If that cannot be confirmed it exits 1 with `check failed (test key not withdrawn): the test shot was committed and read back, but the test key may still be live (it opens only the reserved test bay zz-check, nothing else)` and the step: run `npm run check` again once the database answers; its start withdraws any leftover test key, and its pass proves none is live.
 The server keeps only the key's SHA-256 fingerprint. The check is made on every request, before the body is read, so a key that has
 been withdrawn is refused from the next request on, with no restart. A fingerprint sent as a key is a
 wrong key. A key made by the set-up command or the key command begins with a letter or a digit (a key made before that may begin with `-` or `_`; it is taken all the same). A bay's name is 1 to 32 lower-case letters, digits and hyphens; the bay is in the address.
@@ -218,6 +219,7 @@ No wait on the database is without a deadline. What a sender sees:
 | --- | --- | --- |
 | a post's whole write, `BEGIN` to `COMMIT` | 5 s | `503 { "error": "unavailable" }`, never `200`; the server then ends and is started again |
 | the idle writer's ping (every 3 s) | 5 s | nothing yet; the next post, or the one in flight, gets `503 unavailable` while the server ends |
+| a writer statement still running or waiting inside the database after our side has given up | `statement_timeout` 5 s, `lock_timeout` 3 s, kept by the database | nothing: our own deadline above has already answered; the database ends the statement and the session, and the lock goes with it (below) |
 | a key lookup | 3 s | `503 { "error": "busy" }` with `Retry-After: 1` |
 | the health look (every 3 s) | 3 s | `/healthz` answers `503 { "error": "database_unreachable" }` |
 
@@ -225,11 +227,23 @@ A sender that gets `503` sends the same post again with the same number and body
 it from what was committed: `200` with the first answer's counts when the commit had happened, or as a new post when it
 had not. A post is never answered `200` before its commit is known.
 
-**When a dead writer's lock is let go.** The writer sets, on its own database session: `tcp_keepalives_idle` 10,
-`tcp_keepalives_interval` 5, `tcp_keepalives_count` 3, `idle_in_transaction_session_timeout` 10000 (ms),
-`idle_session_timeout` 15000 (ms) and `tcp_user_timeout` 15000 (ms) (Postgres 12 or later; a Linux setting: a Windows database reads it back as 0). Postgres ends a dead writer's session, and with it the advisory lock, within **15
-seconds** (10 seconds if the writer died inside a transaction; the keepalives alone would take 25 seconds, which is the case of a peer that stops answering altogether on a database where `tcp_user_timeout` does not act, and not a case outside the 20 seconds below, because an idle session is ended at 15 seconds by `idle_session_timeout` anyway), and a second copy takes the lock at its next try, every 2 seconds: **within 20 seconds** of the writer
-last answering, for an idle, an idle-in-transaction and an active session (an active one is a writer that died while the database was sending it a large answer; only `tcp_user_timeout` ends that one: the session is closed when what it sent is not acknowledged for 15 seconds).
+**When a dead writer's lock is let go.** Every way a writer's session can outlive its process is ended by the database, not by us, and each has a number. The writer sets, on its own database session:
+`tcp_keepalives_idle` 10, `tcp_keepalives_interval` 5, `tcp_keepalives_count` 3, `idle_in_transaction_session_timeout` 10000 (ms), `idle_session_timeout` 12000 (ms), `tcp_user_timeout` 15000 (ms) (Postgres 12 or later; a Linux setting: a Windows database reads it back as 0),
+`statement_timeout` 5000 (ms), `lock_timeout` 3000 (ms) and `client_connection_check_interval` 2000 (ms) (Postgres 14 or later; a Linux setting: a Windows database refuses any value but 0, and then the server runs without it and says so in the deploy log).
+**A dead writer's lock is let go within 20 seconds in every case below (the longest is 19)**: an idle, an idle-in-transaction and an active session, and a statement still running or waiting inside the database. A second copy takes the lock at its next try, every 2 seconds. By case, counted from the moment the session last did something the database was waiting on (its last answer, or the start of the statement it is stuck in):
+
+| The writer's session was | Ended by | Session let go within | A second copy holds the lock within |
+| --- | --- | --- | --- |
+| idle | `idle_session_timeout` 12 s | 12 s | 14 s |
+| idle inside a transaction | `idle_in_transaction_session_timeout` 10 s | 10 s | 12 s |
+| sending an answer nobody acknowledges (active, blocked in its send) | `tcp_user_timeout` 15 s | 15 s | 17 s |
+| a statement still running or waiting inside the database, inside a transaction (a post write: a slow statement, or a wait on a lock) | `statement_timeout` 5 s (a lock wait: `lock_timeout` 3 s), then the aborted transaction, idle in a transaction, 10 s | 15 s | 17 s |
+| a statement still running or waiting inside the database, outside a transaction (the ping, a page of the read-back) | `statement_timeout` 5 s, then idle 12 s | 17 s | 19 s |
+
+The keepalives alone would take 25 seconds, which is the case of a peer that stops answering altogether on a database where `tcp_user_timeout` does not act, and not a case outside the 20 seconds, because an idle session is ended at 12 seconds by `idle_session_timeout` anyway. `statement_timeout` also cuts a statement of the writer's session that is merely slow: a page of the read-back at start must be read within 5 seconds, and a read of 24 MB took 49 ms on a PC. Where the database holds `client_connection_check_interval`, a writer whose process is gone (its socket closed) and whose statement is running or waiting is noticed within 2 seconds and ended, much earlier than the table says; it cannot see a network that simply stops carrying packets, for which the rows above are.
+Not covered: a `COMMIT` that waits for a synchronous standby is not counted on to be ended by `statement_timeout` (this card assumes a database without one; that was not checked on Railway), and a session blocked in sending its answer is the case of `tcp_user_timeout`, not of `statement_timeout` (the database cannot report an error to a client it cannot send to).
+
+**What was shown, and where.** The sums above are arithmetic of the settings (the library test D4 computes them from the defaults the server runs with; the database test H10 asserts that the server asks for exactly these nine). What a database showed was seen on a Windows database (the embedded Postgres 18.7 the tests start on a PC), with numbers scaled down so the tests are quick: a second copy took the lock from a writer behind a network that stopped carrying packets in the idle, the idle-in-transaction and the idle-writer's-ping cases (tests H1 to H3), and from a writer whose statement was held inside the database by a lock or by a sleep, behind a silent network and with its socket closed (tests H11, H12 and H13). The release of `tcp_user_timeout` (test H7) and of `client_connection_check_interval` (test H14) was not run on Linux or on Railway: a Windows database reads the first back as 0 and refuses the second, so those two tests skip there, with their reason. Nothing was run on Railway's database. The first deploy's handoff check (`RAILWAY.md`, step 7) is what the owner can do there, and it says what it proves and what it does not.
 
 **Postgres 14 or later.** The writer sets `idle_session_timeout`, which older versions do not have. A database that refuses a session setting is not a passing trouble: the server prints `hosted: the database refused the session setting idle_session_timeout; this server needs Postgres 14 or later` (the setting and the floor, never the address) and ends with exit code 1. The deploy never turns healthy; a platform restart policy starts it again and the same line shows again.
 

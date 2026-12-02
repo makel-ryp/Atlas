@@ -60,11 +60,13 @@ New service, from the GitHub repo, on the branch **`forge-port`** (after the car
   This is also what brings the server back from a database that stops answering without disconnecting:
   every wait on the database has a deadline (a post's write 5 s, the idle writer's ping 5 s, a key lookup 3 s;
   the full list is in the hub README), and a writer past its deadline ends the process, so without the restart
-  nothing would start it again. **A dead writer's database lock is let go, and a new copy takes it, within 20
-  seconds**, for an idle, an idle-in-transaction and an active session (an active one is a writer that died while the database was sending it a large answer): the server sets `tcp_keepalives_idle` 10, `tcp_keepalives_interval` 5, `tcp_keepalives_count` 3,
-  `idle_in_transaction_session_timeout` 10 s, `idle_session_timeout` 15 s and `tcp_user_timeout` 15 s on its own session (`idle_session_timeout` needs Postgres 14
-  or later; `tcp_user_timeout` needs 12 or later and acts only on a Linux database, and a Windows one reads it back as 0), so a new copy waits for at most that long, answering `503 busy`, and then takes over.
-  **A slow but healthy database is a named limit, 5 seconds:** a post that takes more than 5 seconds to commit, or an idle ping that takes more than 5 seconds to answer, ends the server and
+  nothing would start it again. **A dead writer's database lock is let go, and a new copy takes it, within 20 seconds in every case below (the longest is 19)**: for an idle, an idle-in-transaction and an active session (an active one is a writer that died while the database was sending it a large answer), and for a statement still running or waiting inside the database (a write waiting on a lock, a slow statement). Every way a writer's session can outlive its process is ended by the database, not by us, and each has a number. The server sets `tcp_keepalives_idle` 10, `tcp_keepalives_interval` 5, `tcp_keepalives_count` 3,
+  `idle_in_transaction_session_timeout` 10 s, `idle_session_timeout` 12 s, `tcp_user_timeout` 15 s, `statement_timeout` 5 s, `lock_timeout` 3 s and `client_connection_check_interval` 2 s on its own session (`idle_session_timeout`, `statement_timeout` and `lock_timeout` need Postgres 14
+  or later; `tcp_user_timeout` needs 12 or later and acts only on a Linux database, and a Windows one reads it back as 0; `client_connection_check_interval` needs 14 or later and is a Linux setting: a Windows database refuses any value but 0, and then the server runs without it and says so in the deploy log, and it is never claimed to act there).
+  The sums, with a second copy's next try every 2 s: idle 12 + 2 = 14 s; idle in a transaction 10 + 2 = 12 s; an active session (`tcp_user_timeout`) 15 + 2 = 17 s; a statement running or waiting inside a transaction (a post write) 5 + 10 (the aborted transaction it leaves) + 2 = 17 s; outside a transaction (the ping, a read-back page) 5 + 12 + 2 = 19 s.
+  A new copy waits for at most that long, answering `503 busy`, and then takes over. **What was shown, and where:** on this PC's Windows database, with scaled-down numbers (tests H1 to H3, and tests H11, H12 and H13: a second copy took the lock from a writer behind a silent network, and from a writer whose statement a lock or a sleep held inside the database); the sums are arithmetic of the defaults (tests D4 and H10).
+  The release of `tcp_user_timeout` and of `client_connection_check_interval` was not run on Linux or on Railway: **a Windows database cannot hold them, and nothing was run on Railway's database.** The first deploy's handoff check (step 7) is the owner's part of that, and says what it proves and what it does not. `statement_timeout` also cuts a page of the read-back at start that takes more than 5 s (the same one number as the post's).
+  **A slow but healthy database is a named limit, 5 seconds:** a post that takes more than 5 seconds to commit, or an idle ping that takes more than 5 seconds to answer, or a page of the read-back that takes more than 5 seconds, ends the server and
   the bay program sends the post again. Repeated slow commits look like a service that restarts in a loop:
   the deploy log shows `hosted server is ending: a commit failed or its outcome is not known (DEADLINE)` (or `hosted server is ending: the writer connection did not answer a ping (DEADLINE)`), then the
   start lines of step 5 again, each start reading every post back. If you see that loop, look at the database
@@ -101,7 +103,8 @@ Deploy it (**Deploy Latest Commit**). Then look at, in this order:
 2. **The deploy log:** these lines: `hosted: listening, waiting for the writer lock`,
    `sim hub (hosted) listening on port <n>`, `hosted: connected to the database, waiting for the writer
    lock`, `hosted: holding the writer lock, reading posts back`, then `hosted: ready, 0 posts read back
-   for 0 bays` (the number of posts is 0 only on the very first deploy). A line `hosted: database not ready (<code>), trying again` means the variable in step 4
+   for 0 bays` (the number of posts is 0 only on the very first deploy). Also, once after each start, `hosted: session limits: tcp_user_timeout held, client_connection_check_interval held (a limit the database does not hold is not in force; the other limits are)`:
+   on Railway's Postgres (Linux) both should say `held`; a `NOT held` means that database cannot hold that limit, so that limit is not in force and the case it covers has no bound from the database (see step 3 and the handoff check in step 7), and nothing ends the server for it. A line `hosted: database not ready (<code>), trying again` means the variable in step 4
    does not reach the database: check the reference and the service name. The line `hosted: the database refused the session setting idle_session_timeout; this server needs Postgres 14 or later` means the database is older than 14 (step 1). One of the lines of step 4
    instead means the variable is missing or empty.
 3. **The health check passes** and the deploy goes live. If it never passes although the log says
@@ -205,12 +208,26 @@ npm run check -- https://<the generated domain>
 
 It makes a temporary key for the test bay `zz-check`, in memory, never printed; posts one made-up shot (the player `ZZTEST-CHECK-<8 characters>`) as post 1 of a new stream for that bay; reads it back with the key; and withdraws the key,
 also when a step fails or you press Ctrl+C. It also withdraws a key an earlier check that died left behind. It accepts `https` and `http` on this computer only, never follows a redirect, and every wait has a deadline. It never prints a key or a
-fingerprint, and it never touches a real bay's stream or view.
+fingerprint, and it never touches a real bay's stream or view. **It passes only when its test key is confirmed withdrawn:** after the withdrawal it reads `sim_keys` (the table of keys) and finds no live key for `zz-check`; a withdrawal statement that did not throw is not enough.
 
-- **A pass** is one line, exit code 0: `writer ready: a test shot was committed and read back`.
+- **A pass** is one line, exit code 0: `writer ready: a test shot was committed and read back`. It also means no key for `zz-check` is live.
 - **A fail** is one line with the status, exit code 1 (for example `check failed (503): the server is not ready to take a post ...`). A `503` after a redeploy usually means the new copy is
   still waiting for the writer lock or reading its posts back: wait a minute and run it again; if it stays, read the deploy log (step 5). `401` means the address is not served from this database. `no answer` means nothing answered in time.
+- **A fail that is about the key** is exit code 1 and one line: `check failed (test key not withdrawn): the test shot was committed and read back, but the test key may still be live (it opens only the reserved test bay zz-check, nothing else): run npm run check again once the database answers; it withdraws any leftover test key when it starts, and it passes only when none is live`.
+  The shot was committed and read back, but the check could not confirm the withdrawal (the database stopped answering just then, or the withdrawal did not take). The key opens only the reserved test bay `zz-check` and nothing a bay uses. **What you do:** run `npm run check` again once the database answers: the next check withdraws it at its start, and its own pass proves none is live. (The reserved bay refuses a hand withdrawal, `npm run keys -- withdraw zz-check`, so the next check is the step.) If the check fails for another reason and the withdrawal cannot be confirmed, a second line says the same about the key.
 - **The cost:** one small row per check (the post) stays for ever under the bay name `zz-check`, with its stream; nothing else does (the key is withdrawn).
+
+**The handoff check (once, on the first deploy, after the first readiness check has passed).** It tests the one thing the owner can test on the hosting service's own database: that a second copy takes the writer lock from the first on it. It takes about five minutes.
+
+1. In the running deployment's deploy log, find the line `hosted: session limits: ...` (step 5). Write down what it says for `tcp_user_timeout` and for `client_connection_check_interval`.
+2. Press **Deploy Latest Commit** again (the same commit). Railway starts a new copy; it answers `/healthz` `200` and everything else `503 busy` while it waits (step 3), and when it is healthy Railway stops the old one.
+3. Open the new deployment's log and the old deployment's log. **Time two things in seconds:** from the moment the old deployment stopped (its last log line, or when its status changed) to the new log's line `hosted: holding the writer lock, reading posts back`; and from that line to `hosted: ready, <n> posts read back for <m> bays`.
+4. As soon as the old deployment has stopped, run `npm run check -- https://<the generated domain>` every few seconds and time the first pass, from the old deployment's stop.
+
+- **A pass is:** the new copy holds the writer lock within 20 seconds of the old deployment's stop (a clean handoff is usually within 2 seconds, the new copy's next try, plus the read-back), the first check pass comes within a few seconds after `ready`, the new log shows no `hosted server is ending` line, and the two session-limit lines you wrote down say `held` for Railway's Linux database.
+- **A fail is:** the new copy still answers `503 busy` (and `npm run check` still says `check failed (503)`) after 20 seconds, or the new log shows `hosted server is ending`, or the service restarts in a loop (step 3). Do not point a bay at it. Look at the deploy log (step 5) and at the database service first; if the writer lock seems stuck, restarting the database service in Railway ends the dead session and frees the lock; tell whoever works on this next.
+- **What it proves:** that on Railway's database a second copy takes the writer lock from a copy that ended, within the time above, and (from the log line) which of the two Linux-only limits that database holds.
+- **What it does not prove:** a redeploy ends the old copy cleanly, which is not a dead writer: a copy that ends closes its connection, so the database lets go of the lock at once and the settings that give the 20 seconds are not what freed it. **Nothing on Railway can make a dead writer.** Stopping or crashing the service ends its process, and the operating system then closes its connections, which the database sees at once; a dead writer is a network that stops carrying packets, or a host that disappears, and neither can be made from Railway's screens. So the 20 seconds for a dead writer is shown only by the tests on a Windows database (tests H1 to H3, and tests H11, H12 and H13, with scaled-down numbers) and by the arithmetic of the settings (tests D4 and H10); it was not run on Linux or on Railway, and this check does not change that. What this check does show is that the limits which produce those seconds are in force on the hosting service's database, as far as the log line says, and that a handoff works there.
 
 ## 8. The bay PC
 
@@ -341,8 +358,9 @@ here is built on it.
 npm run check -- https://<the generated domain>
 ```
 
-- **A pass** is one line: `writer ready: a test shot was committed and read back` (exit code 0). The new copy holds the writer lock and a post was committed and read back with a key.
+- **A pass** is one line: `writer ready: a test shot was committed and read back` (exit code 0). The new copy holds the writer lock, a post was committed and read back with a key, and the check's test key is confirmed withdrawn (no key for `zz-check` is live).
 - **A fail** is one line with the status, for example `check failed (503): ...` (exit code 1). Wait a minute and run it again; if it stays, read the deploy log (step 5) for the lines of a server that is not ready, and do not point the bay programs at it.
-- One small row per check stays for ever under the test bay `zz-check`; the key the check makes is withdrawn every time.
+- `check failed (test key not withdrawn): the test shot was committed and read back, but the test key may still be live ...` (exit code 1) is not a pass: run `npm run check` again once the database answers (step 7).
+- One small row per check stays for ever under the test bay `zz-check`; the key the check makes is withdrawn every time, and the check confirms it by reading `sim_keys`.
 
 Also verify a keyed read for a real bay with `npm run sim:scores` on its PC (the bay program's lines show `server=up`).
