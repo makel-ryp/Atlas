@@ -350,8 +350,9 @@ test('6. the key is in nothing the program printed and in no file of the data fo
       const b = bay(run.base, 'bay-4', key);
       const lines: string[] = [];
       const io = { log: (l: string) => lines.push(l), error: (l: string) => lines.push(l), exit: (n: number) => void lines.push(`exit ${n}`) };
-      const env = { SIM_GSPRO_FILE: b.gspro, SIM_COLLECTOR_DATA: b.data, SIM_HUB_URL: run.base, SIM_BAY: 'bay-4', SIM_BAY_KEY: key };
-      const prog = startProgram(env, io, { now: () => b.clock.t, timer: NO_TIMER })!;
+      const env = { SIM_GSPRO_FILE: b.gspro, SIM_COLLECTOR_DATA: b.data, SIM_HUB_URL: run.base, SIM_BAY: 'bay-4' };
+      // the key is handed in the way a test hands it (the bayKey option): the program takes none from the environment
+      const prog = startProgram(env, io, { now: () => b.clock.t, timer: NO_TIMER, bayKey: key })!;
       assert.ok(prog);
       for (let n = 1; n <= 12; n++) {
         b.write(n);
@@ -366,11 +367,11 @@ test('6. the key is in nothing the program printed and in no file of the data fo
       await prog.stop();
 
       // a program with a wrong key, and a start that is refused with the key in the environment
-      const wrong = startProgram({ ...env, SIM_BAY_KEY: `${key.slice(0, -1)}${key.endsWith('A') ? 'B' : 'A'}`, SIM_COLLECTOR_DATA: join(b.dir, 'data-wrong') }, io, { now: () => b.clock.t, timer: NO_TIMER })!;
+      const wrong = startProgram({ ...env, SIM_COLLECTOR_DATA: join(b.dir, 'data-wrong') }, io, { now: () => b.clock.t, timer: NO_TIMER, bayKey: `${key.slice(0, -1)}${key.endsWith('A') ? 'B' : 'A'}` })!;
       await wrong.tick();
       await wrong.stop();
-      startProgram({ ...env, SIM_HUB_URL: 'http://hub.example.test:5077' }, io, { timer: NO_TIMER });
-      startProgram({ ...env, SIM_BAY: 'Bay 4' }, io, { timer: NO_TIMER });
+      startProgram({ ...env, SIM_HUB_URL: 'http://hub.example.test:5077' }, io, { timer: NO_TIMER, bayKey: key });
+      startProgram({ ...env, SIM_BAY: 'Bay 4' }, io, { timer: NO_TIMER, bayKey: key });
 
       assert.ok(lines.length > 5);
       for (const l of lines) assert.ok(!l.includes(key), `printed: ${l}`);
@@ -421,6 +422,76 @@ test('7. 401 and 403 each show their word, with the batch still waiting and noth
       assert.equal(p1.status().sent, 0);
       await p1.stop();
       await p2.stop();
+    } finally {
+      await closeAll(run);
+      await c.end();
+      removeTemps();
+    }
+  });
+});
+
+test('8. two copies ran with a folder each, then the runbook step: both stopped and kept, the one folder the server still accepts goes on, no new stream, no shot lost; the refused folder is never replaced by an empty one', { timeout: 600_000 }, async () => {
+  await withDatabase(async (db) => {
+    const c = await admin(db);
+    const run = await startHosted(db);
+    try {
+      const key = await newKey(c, 'bay-4');
+      const a = bay(run.base, 'bay-4', key);
+      const second = bay(run.base, 'bay-4', key, { gspro: a.gspro, clock: a.clock }, 'data-second');
+      const first = a.make();
+      for (let n = 1; n <= 10; n++) {
+        a.write(n);
+        await a.settle(first);
+      }
+      const other = second.make();
+      for (let n = 11; n <= 20; n++) {
+        a.write(n);
+        await other.tick(); // the second folder's first post is post 1 of a stream the server has not seen: it becomes the current one
+        await a.settle(other);
+        await first.tick();
+        a.clock.t += 31_000;
+      }
+      assert.equal(first.status().server, 'folder-refused', 'two copies ran: the first folder was refused');
+      // both stopped, both folders kept; GSPro's file moves on while neither runs
+      await first.stop();
+      await other.stop();
+      a.write(21);
+      const stream = async (): Promise<string> => ((await c.query("select stream from sim_bays where bay = 'bay-4'")).rows[0] as { stream: string }).stream;
+      const streamBefore = await stream();
+      const streamOf = (data: string): string => (JSON.parse(readFileSync(join(data, 'sent.json'), 'utf8')) as { stream: string }).stream;
+      assert.equal(streamBefore, streamOf(second.data), 'the server knows the second folder\'s stream');
+      assert.notEqual(streamBefore, streamOf(a.data));
+      const streams = async (): Promise<number> => Number(((await c.query("select count(distinct stream) as n from sim_posts where bay = 'bay-4'")).rows[0] as { n: string }).n);
+      assert.equal(await streams(), 2);
+      const postsBefore = await postCount(c);
+
+      // the step, choosing wrongly first: start the folder the server refuses. It sends nothing, says the plain line, replaces nothing.
+      const lines: string[] = [];
+      const refused = startProgram({ SIM_GSPRO_FILE: a.gspro, SIM_COLLECTOR_DATA: a.data, SIM_HUB_URL: run.base, SIM_BAY: 'bay-4' }, { log: (l) => lines.push(l), error: (l) => lines.push(l), exit: () => undefined }, { bayKey: key, now: () => a.clock.t, timer: NO_TIMER })!;
+      assert.ok(refused);
+      await refused.tick();
+      assert.equal(refused.status().server, 'folder-refused');
+      const said = lines.find((l) => /does not expect this data folder/.test(l)) ?? '';
+      assert.ok(said, `the refusal is said: ${lines.join(' | ')}`);
+      assert.ok(!/empty/.test(said) || /not start with an empty/i.test(said), `it does not tell to start with an empty folder: ${said}`);
+      assert.ok(/keep both|both folders/.test(said) && /choose/.test(said), `it names the step: ${said}`);
+      assert.ok(!said.includes(key));
+      await refused.stop();
+      assert.equal(await stream(), streamBefore, 'the stream for the bay is not replaced');
+      assert.equal(await postCount(c), postsBefore, 'nothing was written');
+
+      // then the folder the server accepts, on its own folder, with no new stream
+      const right = second.make();
+      await a.settle(right);
+      assert.equal(right.status().pending, 0, 'nothing waits');
+      assert.ok(['up', 'unknown'].includes(right.status().server), right.status().server);
+      assert.equal(await stream(), streamBefore, 'still the same stream');
+      assert.equal(await streams(), 2, 'no third stream');
+      assert.equal(streamOf(second.data), streamBefore);
+      // no shot GSPro's file holds is lost: the server's view is the view of everything the file held
+      const got = await getRounds(run.base, 'bay-4', key);
+      assert.equal(got.text, expectedView(copies.slice(0, 21).map((x) => x.records)));
+      await right.stop();
     } finally {
       await closeAll(run);
       await c.end();

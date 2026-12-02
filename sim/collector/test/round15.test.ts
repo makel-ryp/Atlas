@@ -369,10 +369,12 @@ function start(env: Record<string, string>): Started {
   const lines: string[] = [];
   const exits: number[] = [];
   const timer = manualTimer();
+  // The key is handed in the way a test hands it (the bayKey option): the program no longer takes one from the environment.
+  const { SIM_BAY_KEY, ...rest } = env;
   const c = startProgram(
-    { SIM_GSPRO_FILE: join(dir, 'currentRound.dat'), SIM_COLLECTOR_DATA: join(dir, 'data'), ...env },
+    { SIM_GSPRO_FILE: join(dir, 'currentRound.dat'), SIM_COLLECTOR_DATA: join(dir, 'data'), ...rest },
     { log: (l) => lines.push(l), error: (l) => lines.push(l), exit: (n) => exits.push(n) },
-    { timer },
+    { timer, ...(SIM_BAY_KEY === undefined ? {} : { bayKey: SIM_BAY_KEY }) },
   );
   void c?.stop();
   return { started: c !== undefined, lines, exits };

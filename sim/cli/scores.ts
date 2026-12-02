@@ -1,6 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { checkBay, checkHubUrl, CollectorError } from '../collector/src/collector.js';
+import { keyFilePath, readKeyFile } from './bay-key-file.js';
 import { formatScorecard, issuesLine, type BookIssue, type RoundScore } from '../core/src/index.js';
 
 // `npm run sim:scores`: asks the server for one bay's rounds and prints the scorecard the other tools print.
@@ -111,7 +112,11 @@ export async function runScores(env: Env, args: readonly string[], options: { ti
   let url: string;
   let key: string | undefined;
   try {
-    key = checkBay(env.SIM_BAY, env.SIM_BAY_KEY);
+    // The key is the one in the file the set-up command made (npm run sim:bay-key). A key in the environment is still read, for tests.
+    let rawKey = env.SIM_BAY_KEY;
+    const keyFile = keyFilePath(env);
+    if ((rawKey === undefined || rawKey.trim() === '') && env.SIM_BAY !== undefined && env.SIM_BAY !== '' && keyFile !== undefined) rawKey = readKeyFile(keyFile);
+    key = checkBay(env.SIM_BAY, rawKey);
     const base = checkHubUrl(env.SIM_HUB_URL || 'http://127.0.0.1:5077', key !== undefined);
     url = key === undefined ? `${base}/v0/rounds` : `${base}/v1/bays/${env.SIM_BAY}/rounds`;
   } catch (e) {

@@ -239,9 +239,9 @@ test('I10. through the program: a folder used for one server and started for ano
   const r = await usedFolder(keyed(A), A);
   const lines: string[] = [];
   const codes: number[] = [];
-  const env = { SIM_GSPRO_FILE: r.gspro, SIM_COLLECTOR_DATA: r.data, SIM_HUB_URL: B, SIM_BAY: 'bay-4', SIM_BAY_KEY: KEY };
+  const env = { SIM_GSPRO_FILE: r.gspro, SIM_COLLECTOR_DATA: r.data, SIM_HUB_URL: B, SIM_BAY: 'bay-4' };
   const before = snapshot(r.data);
-  const got = startProgram(env, { log: (l) => lines.push(l), error: (l) => lines.push(l), exit: (n) => void codes.push(n) }, { post: okPost, timer: manualTimer() });
+  const got = startProgram(env, { log: (l) => lines.push(l), error: (l) => lines.push(l), exit: (n) => void codes.push(n) }, { post: okPost, timer: manualTimer(), bayKey: KEY });
   assert.equal(got, undefined);
   assert.deepEqual(codes, [1]);
   assert.equal(lines.length, 1);
