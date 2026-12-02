@@ -274,9 +274,11 @@ function padded(bytes: number): string {
   return JSON.stringify(Array.from({ length: Math.ceil(bytes / unit) }, () => one[0]));
 }
 
-const TCP_USER_MS = 3000;
+// the papers' numbers, not scaled ones: tcp_user_timeout 15 s, and a second copy holds the lock within 20 s
+const TCP_USER_MS = 15_000;
+const LET_GO_LIMIT_MS = 20_000;
 
-test('H7. F1-r6, review 6 case B: a writer that dies while the database is SENDING it a read-back page larger than the socket buffers is let go within the stated time too (where the database holds tcp_user_timeout)', { timeout: 180_000 }, async () => {
+test('H7. F1-r6, review 6 case B: a writer that dies while the database is SENDING it a read-back page larger than the socket buffers is let go within the stated time too (the release part is skipped where the database cannot hold tcp_user_timeout)', { timeout: 240_000 }, async (t) => {
   await withDatabase(async (db) => {
     const c = await admin(db);
     const proxy = await startHangProxy(db.port);
@@ -300,24 +302,28 @@ test('H7. F1-r6, review 6 case B: a writer that dies while the database is SENDI
       await first.hosted.close();
       const tDead = Date.now();
 
-      // the premise: the dead writer's session is ACTIVE, waiting to write to a client that no longer reads (neither idle timeout applies to it)
-      const act = (await c.query("select state, wait_event from pg_stat_activity where query like '%from sim_posts where seq >%' and pid <> pg_backend_pid()")).rows as Array<{ state: string; wait_event: string }>;
-      assert.equal(act.length, 1, 'the dead writer\'s session is still there');
-      assert.deepEqual([act[0]!.state, act[0]!.wait_event], ['active', 'ClientWrite'], 'blocked in its send, not idle');
+      // the premise (its own check, and it passes on every database): the dead writer's session is ACTIVE, waiting to write to a client that no longer reads
+      // (neither idle timeout applies to it)
+      await t.test('H7 premise: the session of the dead writer is active and blocked in its send, not idle', async () => {
+        const act = (await c.query("select state, wait_event from pg_stat_activity where query like '%from sim_posts where seq >%' and pid <> pg_backend_pid()")).rows as Array<{ state: string; wait_event: string }>;
+        assert.equal(act.length, 1, 'the session of the dead writer is still there');
+        assert.deepEqual([act[0]!.state, act[0]!.wait_event], ['active', 'ClientWrite'], 'blocked in its send, not idle');
+      });
 
-      if (held) {
-        // a second copy takes the writer lock within the stated time: the session's own tcp_user_timeout lets it go
-        second = await startHosted(db, { ...quick, databaseUrl: urlOf(db) }, false);
-        await until('the second copy to hold the writer lock', () => second!.lines.log.some((l) => /holding the writer lock/.test(l)), TCP_USER_MS + 8000);
-        const waited = Date.now() - tDead;
-        assert.ok(waited < TCP_USER_MS + 8000, `the second copy held the lock ${waited} ms after the first ended (limit ${TCP_USER_MS} + 8000)`);
-        await second.hosted.whenReady();
-        console.log(`H7: tcp_user_timeout acted: the second copy took the lock ${waited} ms after the stalled writer died`);
-      } else {
-        // This database (Windows) cannot hold tcp_user_timeout, so nothing here can let the session go: this test then shows only the premise above.
-        // It does not claim the session is released. The deadline to prove it needs a Linux database (the hosted service's).
-        console.log('H7: this database does NOT hold tcp_user_timeout, so only the premise (an active, ClientWrite session) was shown; the release was not and cannot be shown on this PC');
-      }
+      // the release (its own check): where the database cannot hold tcp_user_timeout (a Windows build takes the setting and reads it back as 0) nothing here can
+      // let the session go, so this is SKIPPED with its reason, never passed. It needs a Linux database (the hosted service's).
+      await t.test(
+        `H7 release: a second copy takes the writer lock within ${LET_GO_LIMIT_MS} ms of the stalled writer's death (tcp_user_timeout ${TCP_USER_MS} ms)`,
+        { skip: held ? false : 'this database does not hold tcp_user_timeout (a Windows build reads it back as 0), so the release was NOT checked here; it needs a Linux database' },
+        async () => {
+          second = await startHosted(db, { ...quick, databaseUrl: urlOf(db) }, false);
+          await until('the second copy to hold the writer lock', () => second!.lines.log.some((l) => /holding the writer lock/.test(l)), LET_GO_LIMIT_MS);
+          const waited = Date.now() - tDead;
+          assert.ok(waited < LET_GO_LIMIT_MS, `the second copy held the lock ${waited} ms after the first ended (limit ${LET_GO_LIMIT_MS})`);
+          await second.hosted.whenReady();
+          console.log(`H7: tcp_user_timeout acted: the second copy took the lock ${waited} ms after the stalled writer died`);
+        },
+      );
     } finally {
       await ends(() => closeAll(first, second), () => c.end(), () => proxy.close());
     }

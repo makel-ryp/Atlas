@@ -44,12 +44,20 @@ export function expectEnd(run: Running): void {
   run.mayEnd = true;
 }
 
-/** Fails, naming the server's own line, for any server that asked to end and was not said to be meant to. */
+/** The lines a server prints when it asks to end: a failed or unknown commit, a lost writer, a ping or read-back that did not answer (fatal), and a database below the floor. */
+const ENDING_LINE = /hosted server is ending|refused the session setting/;
+
+/**
+ * Fails, naming the server's own line, for any server that asked to end and was not said to be meant to. A server asked to end when its exit hook was called
+ * OR when it printed its ending line: a server closed within 100 ms of asking never runs its hook (close() cancels it), and is caught by the line.
+ */
 export function assertNeverEnded(runs: readonly Running[]): void {
   for (const r of runs) {
-    if (r.mayEnd === true || r.exits.length === 0) continue;
-    const why = r.lines.warn.filter((l) => /ending|refused the session setting/.test(l)).slice(0, 2).join(' / ');
-    assert.fail(`the server asked to end (exit ${r.exits.join(', ')}) in a test that does not mean to end it: ${why || 'no line'}`);
+    if (r.mayEnd === true) continue;
+    const lines = r.lines.warn.filter((l) => ENDING_LINE.test(l));
+    if (r.exits.length === 0 && lines.length === 0) continue;
+    const how = r.exits.length > 0 ? `exit ${r.exits.join(', ')}` : 'its exit hook had not yet run when the test closed it';
+    assert.fail(`the server asked to end (${how}) in a test that does not mean to end it: ${lines.slice(0, 2).join(' / ') || 'no line'}`);
   }
 }
 
