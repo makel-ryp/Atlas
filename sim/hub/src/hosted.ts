@@ -248,12 +248,18 @@ export function createHosted(options: HostedOptions): Hosted {
     const work = (async () => {
       const c = await p.connect();
       held = c;
+      // The rule for every client checked out of a pool: it has an 'error' listener for the whole time it is out (the pool's own is off while a client is
+      // out, and an 'error' event nobody listens for ends the process), and a client that errors is destroyed, never handed back for reuse. The
+      // statement in flight fails by itself when the connection dies, so the caller is told 503 through the catch below.
+      const onError = (): void => burn(c);
+      c.on('error', onError);
       if (timedOut) {
         burn(c);
         throw new DeadlineError(`${what} did not answer in time`);
       }
       try {
         const r = await q(c, text, values, ms, what);
+        c.removeListener('error', onError);
         released = true;
         c.release();
         return r;

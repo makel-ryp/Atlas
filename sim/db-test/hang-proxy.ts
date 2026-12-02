@@ -33,6 +33,11 @@ export interface HangProxy {
   /** Resolves when a holdOn has fired. */
   fired(): boolean;
   conns(): ProxyConn[];
+  /**
+   * Closes HARD (a reset, not a goodbye) both sockets of every connection that has sent the database a chunk containing this text, and of no other:
+   * the program sees its connection die under it while a statement is in flight, and the database's side is told too.
+   */
+  dropConnectionsThatSent(text: string): number;
   /** Ends every socket and the listener. Safe to call twice. */
   close(): Promise<void>;
 }
@@ -46,6 +51,7 @@ export async function startHangProxy(targetPort: number): Promise<HangProxy> {
   let nextId = 1;
   const conns: ProxyConn[] = [];
   const sockets = new Set<net.Socket>();
+  const pairs = new Map<number, { client: net.Socket; upstream: net.Socket; sent: Buffer[] }>();
 
   const server = net.createServer((client) => {
     const rec: ProxyConn = { id: nextId++, clientClosed: false, upstreamClosed: false };
@@ -53,11 +59,14 @@ export async function startHangProxy(targetPort: number): Promise<HangProxy> {
     const upstream = net.connect({ host: '127.0.0.1', port: targetPort });
     sockets.add(client);
     sockets.add(upstream);
+    const pair = { client, upstream, sent: [] as Buffer[] };
+    pairs.set(rec.id, pair);
     client.on('error', () => undefined);
     upstream.on('error', () => undefined);
 
     client.on('data', (d: Buffer) => {
       arrivals.push(d);
+      pair.sent.push(d);
       if (hung) return;
       if (stall !== undefined && d.includes(stall)) {
         stall = undefined;
@@ -130,6 +139,20 @@ export async function startHangProxy(targetPort: number): Promise<HangProxy> {
       didFire = false;
     },
     fired: () => didFire,
+    dropConnectionsThatSent: (text) => {
+      const needle = Buffer.from(text, 'latin1');
+      let n = 0;
+      for (const [id, p] of pairs) {
+        if (!p.sent.some((b) => b.includes(needle))) continue;
+        n++;
+        pairs.delete(id);
+        for (const sock of [p.client, p.upstream]) {
+          if (typeof sock.resetAndDestroy === 'function') sock.resetAndDestroy();
+          else sock.destroy();
+        }
+      }
+      return n;
+    },
     conns: () => conns,
     async close() {
       if (closed) return;

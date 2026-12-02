@@ -372,3 +372,37 @@ test('H8. the idle writer is pinged by a ping that never starts while a post is 
     }
   });
 });
+
+test('H9. a pool connection dropped hard while a key lookup is in flight is a 503, not the end of the process; the next lookup is answered on a new connection', { timeout: 120_000 }, async () => {
+  await withDatabase(async (db) => {
+    const proxy = await startHangProxy(db.port);
+    const c = await admin(db);
+    let run: Running | undefined;
+    try {
+      const key = await newKey(c, 'bay-p');
+      run = await startHosted(db, { ...quick, databaseUrl: via(db, proxy), pingEveryMs: 600_000, postDeadlineMs: 60_000, lookupDeadlineMs: 8000, healthEveryMs: 600_000 });
+      assert.equal((await getRounds(run.base, 'bay-p', key)).status, 200);
+
+      // the lookup is in flight (the network holds the statement), and the pool's socket is closed hard under it
+      proxy.hang();
+      const t0 = Date.now();
+      const pending = getRounds(run.base, 'bay-p', key);
+      await pause(400);
+      assert.ok(proxy.dropConnectionsThatSent('from sim_keys') >= 1, 'a pool connection was dropped');
+      const g = await pending;
+      assert.equal(g.status, 503, 'the caller is told 503');
+      assert.ok(Date.now() - t0 < 6000, `answered at once (after ${Date.now() - t0} ms), not at the lookup deadline`);
+      assert.deepEqual(run.exits, [], 'the process was not asked to end');
+      assert.ok(!run.lines.warn.some((l) => /hosted server is ending/.test(l)));
+
+      // the next lookup is answered, and so on a connection that is alive: the dropped one was destroyed, never handed out again (a dead one cannot answer)
+      proxy.heal();
+      const asked = proxy.seen('select bay from sim_keys');
+      assert.equal((await getRounds(run.base, 'bay-p', key)).status, 200);
+      assert.ok(proxy.seen('select bay from sim_keys') > asked, 'the lookup reached the database');
+      assert.deepEqual(run.exits, []);
+    } finally {
+      await ends(() => closeAll(run), () => c.end(), () => proxy.close());
+    }
+  });
+});
