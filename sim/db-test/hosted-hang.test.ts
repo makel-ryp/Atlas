@@ -296,7 +296,8 @@ test('H7. F1-r6, review 6 case B: a writer that dies while the database is SENDI
       await c.query('reset tcp_user_timeout');
 
       // the proxy stops READING both ways when the read-back is asked for, and keeps both sockets open: the database blocks in its send
-      proxy.stallOn('from sim_posts where seq >');
+      // (round 7 B: the read-back page is now asked for by its own statement, after a first statement that reads only the sizes; the stall is on the page's)
+      proxy.stallOn('seq <= $2::bigint');
       const t0 = Date.now();
       first = await startHosted(db, { ...quick, databaseUrl: via(db, proxy), queryDeadlineMs: 2500, session: { ...quick.session, tcpUserTimeoutMs: TCP_USER_MS } }, false);
       expectEnd(first); // the read-back's deadline ends it, on purpose
@@ -309,7 +310,7 @@ test('H7. F1-r6, review 6 case B: a writer that dies while the database is SENDI
       // the premise (its own check, and it passes on every database): the dead writer's session is ACTIVE, waiting to write to a client that no longer reads
       // (neither idle timeout applies to it)
       await t.test('H7 premise: the session of the dead writer is active and blocked in its send, not idle', async () => {
-        const act = (await c.query("select state, wait_event from pg_stat_activity where query like '%from sim_posts where seq >%' and pid <> pg_backend_pid()")).rows as Array<{ state: string; wait_event: string }>;
+        const act = (await c.query("select state, wait_event from pg_stat_activity where query like '%seq <= $2::bigint%' and pid <> pg_backend_pid()")).rows as Array<{ state: string; wait_event: string }>;
         assert.equal(act.length, 1, 'the session of the dead writer is still there');
         assert.deepEqual([act[0]!.state, act[0]!.wait_event], ['active', 'ClientWrite'], 'blocked in its send, not idle');
       });
