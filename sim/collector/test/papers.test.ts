@@ -308,3 +308,59 @@ test('P12. round 6: the papers give the new key route, the readiness check, the 
   assert.equal(/start again with an empty one/.test(program), false);
   assert.ok(program.includes('keep both folders and choose one'));
 });
+
+test('P13. round 6, sitting C: the papers say the let-go time for an idle, an idle-in-transaction and an active session, the ping\'s 5 s, what /healthz shows, the refused-floor loop and its cure, what a folder with nothing to send shows, and how a replaced key is seen accepted', () => {
+  const d = createHosted({ databaseUrl: 'postgres://unused' }).deadlines();
+  const HUBF = flat(HUB);
+  const APIF = flat(API);
+  const RF = flat(RAILWAY);
+  // F7: one number names the slow-but-healthy limit: the ping's deadline is the post's
+  assert.equal(d.pingDeadlineMs, d.postDeadlineMs, 'the code: the ping is not shorter than the post');
+  assert.equal(d.postDeadlineMs, 5000);
+  assert.ok(APIF.includes("| the idle writer's ping (every 3 s) | 5 s |"), 'API.md: the ping row says 5 s');
+  assert.ok(HUBF.includes('(`select 1`, 5 seconds to answer, only when no post is in flight'), 'the hub README: the ping has 5 seconds');
+  assert.ok(RF.includes("the idle writer's ping 5 s"), 'RAILWAY.md: the ping has 5 s');
+  assert.equal(/ping 2 s|2 seconds to answer/.test(RF + HUBF + APIF), false, 'no paper still says the ping has 2 s');
+  for (const [name, paper] of [['RAILWAY.md', RF], ['the hub README', HUBF]] as const) {
+    assert.ok(paper.includes('a post that takes more than 5 seconds') || paper.includes('a commit that takes more than 5 seconds'), `${name}: the named limit is one number`);
+    assert.ok(paper.includes('or an idle ping'), `${name}: the same 5 seconds is the ping's`);
+  }
+  // F1: the let-go time holds for idle, idle-in-transaction and active sessions, with the settings that give it
+  for (const [name, paper] of [['RAILWAY.md', RF], ['the hub README', HUBF], ['API.md', APIF]] as const) {
+    assert.ok(paper.includes('tcp_user_timeout'), `${name} names tcp_user_timeout`);
+    assert.ok(paper.includes('an idle, an idle-in-transaction and an active session'), `${name}: the time holds for all three`);
+    assert.ok(/within\s(\*\*)?20 seconds/.test(paper), `${name} says 20 seconds`);
+  }
+  assert.ok(HUBF.includes('`tcp_user_timeout` 15 s'), 'the hub README gives the value');
+  assert.ok(APIF.includes('`tcp_user_timeout` 15000 (ms)'), 'API.md gives the value');
+  assert.ok(RF.includes('`tcp_user_timeout` 15 s'), 'RAILWAY.md gives the value');
+  assert.ok(HUBF.includes('Linux') && HUBF.includes('reads it back as 0'), 'the hub README says what a Windows database does with it');
+  // F4: /healthz, as the code answers
+  assert.ok(APIF.includes('`503 { "error": "ending" }`') && APIF.includes('`503 { "error": "starting" }`'));
+  assert.ok(APIF.includes("until the writer session's settings have been taken once"));
+  assert.ok(RF.includes("until the writer session's settings have been taken once") && RF.includes('while the server is ending'));
+  assert.ok(HUBF.includes("until the writer session's settings have been taken once"));
+  const hosted = read('../../hub/src/hosted.ts');
+  assert.ok(hosted.includes("'ending'") && hosted.includes("'starting'") && hosted.includes('settingsTaken'));
+  // the refused-floor loop, as the deploy log shows it, and its cure
+  const step1 = RAILWAY.slice(RAILWAY.indexOf('## 1.'), RAILWAY.indexOf('## 2.'));
+  const refusal = 'hosted: the database refused the session setting idle_session_timeout; this server needs Postgres 14 or later';
+  const block = /```\n([^`]*)```/.exec(step1)?.[1] ?? '';
+  assert.equal(block.split('\n').filter((l) => l === refusal).length, 2, 'step 1 shows the log block with the refusal line at two starts in a row');
+  assert.ok(block.includes('hosted: listening, waiting for the writer lock') && block.includes('sim hub (hosted) listening on port <n>'), 'the block has the lines the log shows at each start');
+  assert.ok(flat(step1).includes('Restart policy: Always') && flat(step1).includes('not a redeploy'), 'step 1 says why it repeats and that a redeploy is not the cure');
+  assert.ok(flat(step1).includes('a database of Postgres 14 or later'));
+  // F8: a folder with nothing to send
+  const C = flat(COLLECTOR);
+  for (const [name, paper] of [['the collector README', C], ['RAILWAY.md', RF]] as const) {
+    assert.ok(paper.includes('a folder with nothing to send stays `unknown` until a shot is played'), `${name}: what a folder with nothing to send shows`);
+    assert.ok(paper.includes('a wrong choice is refused at its next post'), `${name}: a wrong choice is refused at its next post`);
+  }
+  // F9: a replaced key is seen accepted by a keyed read on the bay PC
+  const replacing = RF.slice(RF.indexOf('**Replacing a key**'), RF.indexOf('**The readiness check.**'));
+  assert.ok(replacing.length > 200, 'the paragraph was found');
+  assert.ok(replacing.includes('keyed read') && replacing.includes('`npm run sim:scores`') && replacing.includes('on that bay PC'));
+  assert.ok(replacing.includes("the readiness check uses its own test key") && replacing.includes('`server=up` needs a shot'));
+  assert.equal(replacing.includes('so the bay is never without one'), false, 'the untrue claim is gone');
+  assert.ok(replacing.includes('the old key then lives only in the running program'), 'what is true once the file is replaced');
+});

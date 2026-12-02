@@ -12,7 +12,20 @@ there. What the code does is in [README.md](README.md) and [API.md](API.md) (ver
 ## 1. The database
 
 In the project, have one Postgres database service (this note calls it `Postgres`; if yours is named
-otherwise, use its name in step 4). **It must be Postgres 14 or later:** the server sets `idle_session_timeout` on its writer session (so a dead writer's lock is let go, step 3), and that setting does not exist before 14. A database that is older refuses it, and the deploy log then shows, once and in plain words, `hosted: the database refused the session setting idle_session_timeout; this server needs Postgres 14 or later`: the server ends (exit code 1), so the deploy never turns healthy and an earlier deploy, if there is one, keeps running; the restart policy of step 3 starts it again and the same line shows again at each start, so look for it. The fix is a database of 14 or later, not a setting here. **Never add Public Access (a public address) to it**, and check that
+otherwise, use its name in step 4). **It must be Postgres 14 or later:** the server sets `idle_session_timeout` on its writer session (so a dead writer's lock is let go, step 3), and that setting does not exist before 14. A database that is older refuses it. The server then prints one plain line and ends (exit code 1), and the restart policy of step 3 ("Restart policy: Always") starts it again, so **the deploy log shows the same line at every start**, in a loop (the order of the second and third lines can differ):
+
+```
+hosted: listening, waiting for the writer lock
+sim hub (hosted) listening on port <n>
+hosted: the database refused the session setting idle_session_timeout; this server needs Postgres 14 or later
+hosted: listening, waiting for the writer lock
+sim hub (hosted) listening on port <n>
+hosted: the database refused the session setting idle_session_timeout; this server needs Postgres 14 or later
+```
+
+The health check never passes (`/healthz` answers `503` until the writer session's settings have been taken once, and below the floor they never are), so the deploy never goes live and an earlier deploy, if there is one, keeps running. **The cure is a database of Postgres 14 or later, not a redeploy**: deploying again, or restarting, only prints the same lines again, and nothing is wrong with this service's own settings.
+
+**Never add Public Access (a public address) to it**, and check that
 it has none: a new Railway Postgres may come with a public address (a TCP proxy) already switched on.
 Open the database service's settings, find its networking section, and if a public address or a TCP
 proxy is listed there, remove it. Only then go on. (Those names are from Railway's docs as recalled, not
@@ -35,8 +48,9 @@ New service, from the GitHub repo, on the branch **`forge-port`** (after the car
 - **Health check path:** `/healthz`. It answers `200` when the server's last look at its database
   worked (it looks every 3 seconds, and once before it prints `sim hub (hosted) listening on port <n>` (its first line, `hosted: listening, waiting for the writer lock`, comes before that look; the port is open
   during that first look, and the check answers `503` until a look has worked) and `503` when it did
-  not; it makes no database query for a request. It answers `200` even while a second copy waits for the first
-  to end, which is what a redeploy needs.
+  not; it makes no database query for a request. **It also answers `503` while the server is ending, and until the writer session's settings have been taken once**
+  (below the Postgres floor of step 1 they never are: the server ends 0.1 s after it starts, and no check passes in that window, so a deploy on an older database never goes live). It answers `200` even while a second copy waits for the first
+  to end, which is what a redeploy needs: a copy that waits for the writer lock has taken its settings and is healthy.
 - **The config file path:** leave it empty. The repository's root has a settings file for another
   service (see step 9).
 - **Automatic deployments: off** on the connected branch, so a merge into `forge-port` is not a release
@@ -44,15 +58,15 @@ New service, from the GitHub repo, on the branch **`forge-port`** (after the car
 - **Restart policy: Always.** The server ends itself (exit code 1) when a write to its database fails or
   its outcome is not known, and relies on Railway to start it again, which then reads the truth back.
   This is also what brings the server back from a database that stops answering without disconnecting:
-  every wait on the database has a deadline (a post's write 5 s, the idle writer's ping 2 s, a key lookup 3 s;
+  every wait on the database has a deadline (a post's write 5 s, the idle writer's ping 5 s, a key lookup 3 s;
   the full list is in the hub README), and a writer past its deadline ends the process, so without the restart
-  nothing would start it again. **The time within which a dead writer's database lock is let go is 20
-  seconds**: the server sets `tcp_keepalives_idle` 10, `tcp_keepalives_interval` 5, `tcp_keepalives_count` 3,
-  `idle_in_transaction_session_timeout` 10 s and `idle_session_timeout` 15 s on its own session (needs Postgres 14
-  or later), so a new copy waits for at most that long, answering `503 busy`, and then takes over.
-  **A slow but healthy database is a named limit:** a commit that takes more than 5 seconds ends the server and
+  nothing would start it again. **A dead writer's database lock is let go, and a new copy takes it, within 20
+  seconds**, for an idle, an idle-in-transaction and an active session (an active one is a writer that died while the database was sending it a large answer): the server sets `tcp_keepalives_idle` 10, `tcp_keepalives_interval` 5, `tcp_keepalives_count` 3,
+  `idle_in_transaction_session_timeout` 10 s, `idle_session_timeout` 15 s and `tcp_user_timeout` 15 s on its own session (`idle_session_timeout` needs Postgres 14
+  or later; `tcp_user_timeout` needs 12 or later and acts only on a Linux database, and a Windows one reads it back as 0), so a new copy waits for at most that long, answering `503 busy`, and then takes over.
+  **A slow but healthy database is a named limit, 5 seconds:** a post that takes more than 5 seconds to commit, or an idle ping that takes more than 5 seconds to answer, ends the server and
   the bay program sends the post again. Repeated slow commits look like a service that restarts in a loop:
-  the deploy log shows `hosted server is ending: a commit failed or its outcome is not known (DEADLINE)`, then the
+  the deploy log shows `hosted server is ending: a commit failed or its outcome is not known (DEADLINE)` (or `hosted server is ending: the writer connection did not answer a ping (DEADLINE)`), then the
   start lines of step 5 again, each start reading every post back. If you see that loop, look at the database
   service's load, memory and disk in Railway first; the bay programs keep their posts and send them again once the
   server stays up.
@@ -177,8 +191,8 @@ A `401` from the readiness check or from the bay program only shows that the rea
 
 **Replacing a key** (a key that may have been seen, or a new bay PC): on the bay PC run `npm run sim:bay-key` again (it replaces the file; the running program
 keeps the old key in memory until it is restarted); carry the new fingerprint and `add` it as above (the bay then has two live keys, both work); stop and start the
-bay program and see it accepted (`server=up` in its lines, and the readiness check passes); **only then** `withdraw <bay> <the old number>`. Keep the old key
-live until the new one has passed, so the bay is never without one.
+bay program and see the new key accepted by **a keyed read on that bay PC**: run `npm run sim:scores` there (it reads the same key file, and a scorecard, not a `401`, shows the server accepts the new key). Not by the readiness check (the readiness check uses its own test key and says nothing about the bay's new one), and not by `server=up` (`server=up` needs a shot to be played); **only then** `withdraw <bay> <the old number>`. Until you do, the old key stays live on the server; on the bay PC the old key is gone from the disk
+once the file is replaced, and the old key then lives only in the running program's memory until that program is restarted.
 
 **The readiness check.** `/healthz` is not writer readiness: a server that is still waiting for the writer lock (a rollout) answers it `200`. After the first key, and after every redeploy,
 in the service's shell on your own computer:
@@ -305,7 +319,7 @@ answered `503 busy` (the program shows `server=busy` and tries again by itself);
 - `folder-refused`: the server answered `409`: it does not expect this data folder. Nothing more is
   sent until the program is restarted; it keeps reading GSPro's file. **Stop it, and do not start with an empty folder yet.** If two copies of the program ever ran on this
   GSPro file, follow "If something went wrong" in the collector README: stop both, keep both data folders, choose exactly one copy, and reconcile before any stream is replaced.
-  A new, empty folder is only for a folder the server refuses at start, or one put back from a copy.
+  A new, empty folder is only for a folder the server refuses at start, or one put back from a copy. To tell which folder the server accepts: a folder with nothing to send stays `unknown` until a shot is played (it shows neither `server=up` nor `folder-refused`), and a wrong choice is refused at its next post, with the line that sends you back here; nothing is lost either way.
 
 ## 9. A note on Railway's settings files
 

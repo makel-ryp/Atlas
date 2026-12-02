@@ -150,7 +150,7 @@ or the requests of one address, but the platform** (behind its proxy every calle
 
 | Request | Answer |
 |---|---|
-| `GET /healthz` (no key) | `200 { "ok": true }` when the server's last look at its database worked, even while this server waits for the writer lock; `503 { "error": "database_unreachable" }` when it did not. The server looks every 3 seconds, and once before it prints `sim hub (hosted) listening on port <n>` (its first line, `hosted: listening, waiting for the writer lock`, comes before that look; the port is open during that first look, and `/healthz` answers `503` until a look has worked); a request makes no query. Any method but `GET`: `405` |
+| `GET /healthz` (no key) | `200 { "ok": true }` when the server's last look at its database worked, even while this server waits for the writer lock; `503 { "error": "database_unreachable" }` when it did not, `503 { "error": "ending" }` while the server is ending, and `503 { "error": "starting" }` until the writer session's settings have been taken once (a copy that waits for the writer lock has taken them and answers `200`). The server looks every 3 seconds, and once before it prints `sim hub (hosted) listening on port <n>` (its first line, `hosted: listening, waiting for the writer lock`, comes before that look; the port is open during that first look, and `/healthz` answers `503` until a look has worked); a request makes no query. Any method but `GET`: `405` |
 | Any other address with no key, a wrong key, a withdrawn key, or a stored fingerprint sent as a key | `401 { "error": "unauthorized" }` with `WWW-Authenticate: Bearer`, decided before the body is read; nothing is written and nothing about the key is printed. This includes addresses that do not exist |
 | A good key, an address that is not one of the two below | `404 { "error": "not_found" }` |
 | A good key on another bay's address | `403 { "error": "wrong_bay" }`; nothing is written |
@@ -217,7 +217,7 @@ No wait on the database is without a deadline. What a sender sees:
 | What stalls | Deadline | The caller sees |
 | --- | --- | --- |
 | a post's whole write, `BEGIN` to `COMMIT` | 5 s | `503 { "error": "unavailable" }`, never `200`; the server then ends and is started again |
-| the idle writer's ping (every 3 s) | 2 s | nothing yet; the next post, or the one in flight, gets `503 unavailable` while the server ends |
+| the idle writer's ping (every 3 s) | 5 s | nothing yet; the next post, or the one in flight, gets `503 unavailable` while the server ends |
 | a key lookup | 3 s | `503 { "error": "busy" }` with `Retry-After: 1` |
 | the health look (every 3 s) | 3 s | `/healthz` answers `503 { "error": "database_unreachable" }` |
 
@@ -226,11 +226,11 @@ it from what was committed: `200` with the first answer's counts when the commit
 had not. A post is never answered `200` before its commit is known.
 
 **When a dead writer's lock is let go.** The writer sets, on its own database session: `tcp_keepalives_idle` 10,
-`tcp_keepalives_interval` 5, `tcp_keepalives_count` 3, `idle_in_transaction_session_timeout` 10000 (ms) and
-`idle_session_timeout` 15000 (ms). Postgres ends a dead writer's session, and with it the advisory lock, within **15
+`tcp_keepalives_interval` 5, `tcp_keepalives_count` 3, `idle_in_transaction_session_timeout` 10000 (ms),
+`idle_session_timeout` 15000 (ms) and `tcp_user_timeout` 15000 (ms) (Postgres 12 or later; a Linux setting: a Windows database reads it back as 0). Postgres ends a dead writer's session, and with it the advisory lock, within **15
 seconds** (10 seconds if the writer died inside a transaction; 25 seconds by keepalives alone, for a peer that no longer
 answers at all), and a second copy takes the lock at its next try, every 2 seconds: **within 20 seconds** of the writer
-last answering.
+last answering, for an idle, an idle-in-transaction and an active session (an active one is a writer that died while the database was sending it a large answer; only `tcp_user_timeout` ends that one: the session is closed when what it sent is not acknowledged for 15 seconds).
 
 **Postgres 14 or later.** The writer sets `idle_session_timeout`, which older versions do not have. A database that refuses a session setting is not a passing trouble: the server prints `hosted: the database refused the session setting idle_session_timeout; this server needs Postgres 14 or later` (the setting and the floor, never the address) and ends with exit code 1. The deploy never turns healthy; a platform restart policy starts it again and the same line shows again.
 

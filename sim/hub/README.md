@@ -77,9 +77,9 @@ With neither set, the hub above starts as it always did.
     asks the process to end (exit code 1): the same path as a failed commit. The platform starts it again and it reads
     back what was committed. A post that was committed is answered from what was committed when the bay program sends
     the same number with the same body again (`200`, the first answer's counts); one that was not is taken as new.
-  - **While idle, the writer is pinged every 3 seconds** (`select 1`, 2 seconds to answer, only when no post is in
-    flight). A ping past its deadline ends the server the same way. So a hang with no post in flight is caught within
-    5 seconds.
+  - **While idle, the writer is pinged every 3 seconds** (`select 1`, 5 seconds to answer, only when no post is in
+    flight, and never while another ping is still out). A ping past its deadline ends the server the same way. So a hang with no post in flight is caught within
+    8 seconds (3 + 5). The ping's deadline is the post's, so one number, 5 seconds, is the slow-but-healthy limit.
   - **A key lookup, the read of the live keys and the health look have a deadline of 3 seconds each.** A lookup past it
     is answered `503` and the pool connection it used is destroyed and removed from the pool, never handed out again; a
     health look past it makes `/healthz` answer `503` (within 3 s + 3 s: a look, then its deadline).
@@ -88,18 +88,20 @@ With neither set, the hub above starts as it always did.
     then the start gives up with a plain line and tries again; it is never waited for without end.
   - **The database's own limits on the writer's session**, set by the writer on its own session when it connects:
     `tcp_keepalives_idle` 10 s, `tcp_keepalives_interval` 5 s, `tcp_keepalives_count` 3 (a dead peer is dropped after
-    10 + 3 x 5 = 25 s), `idle_in_transaction_session_timeout` 10 s and `idle_session_timeout` 15 s. The last one is
+    10 + 3 x 5 = 25 s), `idle_in_transaction_session_timeout` 10 s, `idle_session_timeout` 15 s and `tcp_user_timeout` 15 s. The last two are
     not in the reviewer's list: the keepalives cannot act while the other end still answers them (a proxy that keeps the
-    socket open), but a writer that no longer pings is idle, and the database ends an idle session of 15 s. **So a
-    dead writer's session, and the advisory lock with it, is let go within 15 seconds** (10 seconds when it died inside
-    a transaction), and a second copy takes the lock at its next try (every 2 s): **within 20 seconds**. **Postgres 14 or later is
+    socket open), but a writer that no longer pings is idle, and the database ends an idle session of 15 s; and a writer that died while the database was
+    SENDING it a large answer (a read-back page that does not fit the socket buffers) is not idle but active, blocked in its send, and only `tcp_user_timeout` ends it: the
+    session is closed when what it sent is not acknowledged for 15 s. **So a dead writer's session, and the advisory lock with it, is let go within 15 seconds** (10 seconds when it
+    died inside a transaction), and a second copy takes the lock at its next try (every 2 s): **within 20 seconds, for an idle, an idle-in-transaction and an active session.** `tcp_user_timeout` needs Postgres 12 or later
+    and is a Linux setting: a Windows database (the embedded one the tests use on a Windows PC) takes it and reads it back as 0, so the active case is shown against a Linux database only, and was not run on Railway. **Postgres 14 or later is
     needed:** an older one has no `idle_session_timeout`, and a database that refuses a session setting is not a passing trouble. The server prints one plain line,
     `hosted: the database refused the session setting idle_session_timeout; this server needs Postgres 14 or later` (the setting's name and the floor; nothing of the database address), and ends (exit code 1) instead of trying again for ever: a server that listened, answered `/healthz` and
-    never became ready would look well. The deploy never turns healthy, so an earlier deploy keeps running, and the platform's restart policy (`RAILWAY.md` step 3) starts it again, which prints the same line each time.
+    never became ready would look well. `/healthz` answers `503` until the writer session's settings have been taken once (and while the server is ending), which below the floor is never, so the deploy never turns healthy and an earlier deploy keeps running, and the platform's restart policy (`RAILWAY.md` step 3) starts it again, which prints the same line each time.
   - **The key command** (`npm run keys`) has 15 s to connect, 10 s for each statement and 60 s in all; past one it
     prints one line (`the database did not answer ...`) and exits 1. It never prints the address.
-  - **Limits: a commit over the deadline.** On a database that is slow but healthy, a commit that takes longer than
-    5 seconds ends the server and the bay program sends the post again, so repeated slow commits look, to the operator,
+  - **Limits: a commit over the deadline.** On a database that is slow but healthy, a commit that takes more than
+    5 seconds, or an idle ping that takes more than 5 seconds to answer, ends the server and the bay program sends the post again, so repeated slow commits look, to the operator,
     like a service that restarts in a loop: the deploy log shows `hosted server is ending: a commit failed or its outcome
     is not known (DEADLINE)` (or `the writer connection did not answer a ping (DEADLINE)`), then the start lines again
     and `hosted: ready, <n> posts read back for <m> bays`, with each start reading every post back, so each start takes longer as

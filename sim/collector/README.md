@@ -307,7 +307,7 @@ still accepts; the other folder's next post is refused with a `409` (`folder-ref
 1. **Stop both copies** (Ctrl+C in each window). **Keep both data folders exactly as they are**: delete nothing, move nothing, put nothing back.
 2. **Choose exactly one copy**, and restart that one **on its own data folder, with no new stream** (the same `SIM_COLLECTOR_DATA` it had). Against the hosted server, which folder the server
    still accepts is found by trying: start the program on one of the two folders. If its lines show `server=up` and the counts move, it is the folder the server accepts: it is your one copy, leave it running. If it prints
-   `the server does not expect this data folder` (`server=folder-refused`), it sent nothing and replaced nothing: stop it and start the **other** folder in the same way. Never start both at once.
+   `the server does not expect this data folder` (`server=folder-refused`), it sent nothing and replaced nothing: stop it and start the **other** folder in the same way. Never start both at once. A folder with nothing to send (GSPro's file holds no shot it has not already sent) shows neither: a folder with nothing to send stays `unknown` until a shot is played, and a wrong choice is refused at its next post, with the line that sends you back here; nothing is lost either way.
 3. **Set the other folder aside** (a folder with its own name, somewhere that is not `SIM_COLLECTOR_DATA`) and **never start the program on it again**: its waiting shots are older copies of shots GSPro's file holds or the server already has, and the
    program cannot tell which round they belong to.
 
