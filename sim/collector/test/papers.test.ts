@@ -8,7 +8,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createCollector, CollectorError, checkBay, MAX_POST_BYTES, postTimeoutMs, type PostFn } from '../src/collector.js';
 import { takeFolderLock } from '../src/folder-lock.js';
-import { createHosted, HOSTED_MAX_BODY_BYTES } from '../../hub/src/hosted.js';
+import { createHosted, HOSTED_MAX_BODY_BYTES, READ_BACK_PAGE_BYTES, READ_BACK_PAGE_POSTS } from '../../hub/src/hosted.js';
 import { DEFAULT_SESSION_LIMITS } from '../../hub/src/hosted-db.js';
 import { MAX_BODY_BYTES } from '../../hub/src/server.js';
 import { copies, removeTemps, tempDir } from './helpers.js';
@@ -407,6 +407,8 @@ test('P15. round 7: the papers give the database\'s own deadline for a running o
   const sec = (ms: number): number => ms / 1000;
   const code = flat(read('../../hub/src/check-cli.ts'));
   const hosted = flat(read('../../hub/src/hosted.ts'));
+  const retry = createHosted({ databaseUrl: 'postgres://unused' }).deadlines().lockRetryMs; // the interval the server really uses (m4 of review 7: it is read, not copied)
+  assert.equal(retry, 2000);
 
   // item 1: the settings, with the values the server really runs with (read from the code's defaults)
   assert.deepEqual([L.statementMs, L.lockMs, L.connectionCheckMs, L.idleSessionMs], [5000, 3000, 2000, 12_000], 'the defaults the papers describe');
@@ -420,13 +422,26 @@ test('P15. round 7: the papers give the database\'s own deadline for a running o
   for (const [name, paper] of [['RAILWAY.md', RF], ['the hub README', HUBF], ['API.md', APIF]] as const) {
     assert.equal(/idle_session_timeout` 15(000)?( s| \(ms\))/.test(paper), false, `${name}: no paper still gives idle_session_timeout as 15 s`);
     assert.ok(paper.includes('a statement still running or waiting inside the database'), `${name}: the case the reviewer named`);
-    assert.ok(paper.includes('within 20 seconds in every case below (the longest is 19)'), `${name}: the claim, scoped to the cases below, with the longest`);
+    assert.ok(paper.includes('within 20 seconds in every case below, each on a database that holds the limit that case rests on (the longest is 19)'), `${name}: the claim, conditional on the limit each case rests on, with the longest`);
+    assert.equal(paper.includes('within 20 seconds in every case below (the longest is 19)'), false, `${name}: the unconditional claim is gone`);
+    assert.ok(paper.includes('the case of an answer nobody acknowledges (17 s) rests on `tcp_user_timeout`, which a Linux database holds and a Windows one does not') && paper.includes('has no bound of its own'), `${name}: the 17 s case is conditional on tcp_user_timeout`);
     // item 2: what was shown where, and what was not
-    assert.ok(paper.includes('a Windows database') && paper.includes('tests H11, H12 and H13'), `${name}: what was shown on this PC's Windows database, and by which tests`);
+    assert.ok(paper.includes('a Windows database') && paper.includes('tests H11 to H13, H15 and H16'), `${name}: what was shown on this PC's Windows database, and by which tests (H15: lock_timeout alone; H16: the longest case, outside a transaction)`);
+    // item 1 (review 7): every writer statement reads or writes a bounded amount; the page bound, its sum, and what the deploy log shows if a page still cannot be read
+    assert.equal(READ_BACK_PAGE_POSTS, 200);
+    assert.equal(READ_BACK_PAGE_BYTES, 32 * 1024 * 1024);
+    assert.ok(paper.includes('Every statement of the writer reads or writes a bounded amount'), `${name}: the rule for the whole family`);
+    assert.ok(paper.includes(`at most ${READ_BACK_PAGE_POSTS} posts and at most ${READ_BACK_PAGE_BYTES / 1048576} MiB of posts`) && paper.includes('READ_BACK_PAGE_BYTES'), `${name}: the page bound, in posts and in bytes`);
+    assert.ok(paper.includes(`the largest post the server takes is ${HOSTED_MAX_BODY_BYTES / 1048576} MiB`) && paper.includes('a lone post is always read'), `${name}: the lone post`);
+    assert.ok(paper.includes('assumed slowest 20 MB/s') && paper.includes('1.7 s'), `${name}: the assumed rate and the time it gives`);
+    assert.ok(paper.includes('hosted server is ending: could not read the posts back (57014)') && paper.includes('the same line follows every restart'), `${name}: what the deploy log shows if a page still cannot be read, and that it repeats`);
+    assert.ok(paper.includes('What the owner does: look at the database service'), `${name}: what the owner does`);
+    assert.equal(paper.includes('as a slow commit does'), false, `${name}: the read-back loop is not likened to a slow commit, which recovers`);
+    assert.ok(paper.includes(`every ${sec(retry)} s`) || paper.includes(`every ${sec(retry)} seconds`), `${name}: the second copy's try interval, the one the server runs with`);
     assert.ok(paper.includes('was not run on Linux or on Railway'), `${name}: what was not shown`);
   }
   // the sums, each the settings' arithmetic with the second copy's next try (every 2 s): 14, 12, 17, 17 and 19 seconds
-  const sums = [L.idleSessionMs, L.idleInTransactionMs, L.tcpUserTimeoutMs, L.statementMs + L.idleInTransactionMs, L.statementMs + L.idleSessionMs].map((ms) => sec(ms + 2000));
+  const sums = [L.idleSessionMs, L.idleInTransactionMs, L.tcpUserTimeoutMs, L.statementMs + L.idleInTransactionMs, L.statementMs + L.idleSessionMs].map((ms) => sec(ms + retry));
   assert.deepEqual(sums, [14, 12, 17, 17, 19]);
   for (const v of new Set(sums)) assert.ok(APIF.includes(`| ${v} s |`), `API.md's table gives ${v} s`);
   assert.ok(APIF.includes('the aborted transaction') && HUBF.includes('the aborted transaction') && RF.includes('the aborted transaction'), 'the aborted-transaction tail is counted in the sum');
@@ -458,4 +473,9 @@ test('P15. round 7: the papers give the database\'s own deadline for a running o
     assert.ok(paper.includes('reads `sim_keys`'), `${name}: confirmed by reading the table, not by a statement that did not throw`);
   }
   assert.ok(RF.includes('the next check withdraws it at its start'), 'RAILWAY.md: the step is the next check');
+  // review 7, finding 5: an enrol whose answer was lost counts as enrolled, and cannot outrun the confirmation
+  for (const [name, paper] of [['RAILWAY.md', RF], ['the hub README', HUBF], ['API.md', APIF]] as const) {
+    assert.ok(paper.includes('An enrol whose answer was lost') && paper.includes('counts as enrolled') && paper.includes('is refused by the table and cannot leave a live key'), `${name}: the lost enrol`);
+  }
+  assert.ok(code.includes('shutCheckKey(w, checkFingerprint, queryMs)') && code.includes('enrolled = true; const send'), 'the code: the fingerprint is shut before the withdrawal, and the enrol counts from the moment it is attempted');
 });
