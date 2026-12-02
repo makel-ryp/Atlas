@@ -130,7 +130,7 @@ const GATE_MESSAGE = 'a post is already out; this one was not sent';
 export const NOT_FOUND_AFTER_MS = 30_000;
 const DEFAULT_TIDY_BYTES = 1_000_000;
 
-const PC_MESSAGE = 'SIM_HUB_URL must be http://127.0.0.1:<port> or http://localhost:<port>. Without a bay key this program sends only to this PC; an https address needs SIM_BAY and SIM_BAY_KEY.';
+const PC_MESSAGE = 'SIM_HUB_URL must be http://127.0.0.1:<port> or http://localhost:<port>. Without a bay key this program sends only to this PC; an https address needs SIM_BAY and the key file that npm run sim:bay-key makes.';
 const KEYED_MESSAGE = 'SIM_HUB_URL must be https://<address> (or, for a test on this PC, http://127.0.0.1:<port> or http://localhost:<port>). A key is never sent over plain http beyond this PC.';
 
 /** Checks the server address and returns it in one fixed form. With a key: https, or loopback http. Without one: loopback http only. */
@@ -156,11 +156,11 @@ export function checkHubUrl(raw: string, keyed = false): string {
 export function checkBay(bay: string | undefined, rawKey: string | undefined): string | undefined {
   const key = rawKey === undefined || rawKey.trim() === '' ? undefined : rawKey.trim();
   if (key === undefined) {
-    if (bay !== undefined && bay !== '') throw new CollectorError('SIM_BAY is set but SIM_BAY_KEY is not. Set both to send to a server, or neither to send to a hub on this PC.');
+    if (bay !== undefined && bay !== '') throw new CollectorError('SIM_BAY is set but there is no bay key. To send to a server, make the key file with npm run sim:bay-key; to send to a hub on this PC, leave SIM_BAY out.');
     return undefined;
   }
-  if (bay === undefined || !BAY_RE.test(bay)) throw new CollectorError("SIM_BAY must be the bay's name when SIM_BAY_KEY is set: 1 to 32 lower-case letters, digits and hyphens.");
-  if (!KEY_RE.test(key)) throw new CollectorError('SIM_BAY_KEY is not a key this program can send: a key is 16 to 128 characters, letters, digits, - and _ only.');
+  if (bay === undefined || !BAY_RE.test(bay)) throw new CollectorError("SIM_BAY must be the bay's name when there is a bay key: 1 to 32 lower-case letters, digits and hyphens.");
+  if (!KEY_RE.test(key)) throw new CollectorError('the bay key is not one this program can send: a key is 16 to 128 characters, letters, digits, - and _ only.');
   return key;
 }
 

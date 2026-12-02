@@ -2,10 +2,10 @@
 // database (port 0, loopback). The recorded round goes in through the hosted server's own post address with a bay's key, and the command reads it
 // back with the settings in its environment: the known scorecard. A wrong key is 401, another bay's key is 403, and neither prints anything of the
 // answer. Keys made here are test values that live in this test's memory only.
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,10 +16,28 @@ import { admin, assertKnownAnswer, closeAll, copies, getRounds, newKey, postShot
 const SIM = join(dirname(fileURLToPath(import.meta.url)), '..');
 const SCORES = join(SIM, 'cli', 'scores.ts');
 
-function runCommand(env: Record<string, string>, args: string[], cwd: string): Promise<{ code: number | null; out: string; err: string }> {
+// Round 6, sitting C: the command takes its key only from the bay key file (SIM_BAY_KEY in the environment is refused). Each run here says its key as
+// SIM_BAY_KEY in the settings it hands in, and this turns it into a key file in a temporary folder of this file's own, named by SIM_BAY_KEY_FILE on the
+// child process, so the real profile's file is never looked for. The folder is removed when the file's tests end.
+const keyDir = mkdtempSync(join(tmpdir(), 'sim-scores-keys-'));
+after(() => rmSync(keyDir, { recursive: true, force: true }));
+let keyFileNumber = 0;
+function viaKeyFile(env: Record<string, string>): Record<string, string> {
+  const out = { ...env };
+  const key = out.SIM_BAY_KEY;
+  delete out.SIM_BAY_KEY;
+  const file = join(keyDir, `key-${++keyFileNumber}`);
+  if (key !== undefined && key.trim() !== '') writeFileSync(file, `${key}
+`);
+  out.SIM_BAY_KEY_FILE = file;
+  return out;
+}
+
+function runCommand(env0: Record<string, string>, args: string[], cwd: string): Promise<{ code: number | null; out: string; err: string }> {
   return new Promise((resolve) => {
     const base: NodeJS.ProcessEnv = { ...process.env };
     for (const k of Object.keys(base)) if (k.startsWith('SIM_')) delete base[k];
+    const env = viaKeyFile(env0);
     const child = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), SCORES, ...args], { cwd, env: { ...base, ...env }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     let err = '';

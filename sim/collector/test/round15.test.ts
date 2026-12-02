@@ -400,10 +400,10 @@ test('S11. the start rules for SIM_HUB_URL, SIM_BAY and SIM_BAY_KEY', () => {
   ok('no key, loopback http', { SIM_HUB_URL: 'http://127.0.0.1:5077' });
   ok('no key, localhost http', { SIM_HUB_URL: 'http://localhost:5077' });
   ok('no settings at all', {});
-  refused('no key, https', { SIM_HUB_URL: 'https://hub.example.test' }, /SIM_BAY_KEY/);
+  refused('no key, https', { SIM_HUB_URL: 'https://hub.example.test' }, /sim:bay-key/);
   refused('no key, http beyond this PC', { SIM_HUB_URL: 'http://hub.example.test:5077' }, /this PC/);
-  refused('no key, a bay but no key', { SIM_HUB_URL: 'http://127.0.0.1:5077', SIM_BAY: 'bay-4' }, /SIM_BAY_KEY/);
-  refused('an empty key is no key (https)', { SIM_HUB_URL: 'https://hub.example.test', SIM_BAY_KEY: '' }, /SIM_BAY_KEY/);
+  refused('no key, a bay but no key', { SIM_HUB_URL: 'http://127.0.0.1:5077', SIM_BAY: 'bay-4' }, /sim:bay-key/);
+  refused('an empty key is no key (https)', { SIM_HUB_URL: 'https://hub.example.test', SIM_BAY_KEY: '' }, /sim:bay-key/);
 
   // with a key
   ok('key, https', { SIM_HUB_URL: 'https://hub.example.test', SIM_BAY: 'bay-4', SIM_BAY_KEY: KEY });
@@ -423,13 +423,13 @@ test('S11. the start rules for SIM_HUB_URL, SIM_BAY and SIM_BAY_KEY', () => {
   refused('key, https with a user name', { SIM_HUB_URL: 'https://someone@hub.example.test', SIM_BAY: 'bay-4', SIM_BAY_KEY: KEY }, /https/);
   refused('key, https with a query', { SIM_HUB_URL: 'https://hub.example.test/?a=1', SIM_BAY: 'bay-4', SIM_BAY_KEY: KEY }, /https/);
   refused('key, not an address', { SIM_HUB_URL: 'not a url', SIM_BAY: 'bay-4', SIM_BAY_KEY: KEY }, /https/);
-  refused('key, a key that is too short', { SIM_HUB_URL: 'https://hub.example.test', SIM_BAY: 'bay-4', SIM_BAY_KEY: 'short' }, /SIM_BAY_KEY/);
-  refused('key, a key with a space inside', { SIM_HUB_URL: 'https://hub.example.test', SIM_BAY: 'bay-4', SIM_BAY_KEY: 'TESTKEYTESTKEYTESTKEY TESTKEYTESTKEYTESTKEY' }, /SIM_BAY_KEY/);
+  refused('key, a key that is too short', { SIM_HUB_URL: 'https://hub.example.test', SIM_BAY: 'bay-4', SIM_BAY_KEY: 'short' }, /bay key is not one/);
+  refused('key, a key with a space inside', { SIM_HUB_URL: 'https://hub.example.test', SIM_BAY: 'bay-4', SIM_BAY_KEY: 'TESTKEYTESTKEYTESTKEY TESTKEYTESTKEYTESTKEY' }, /bay key is not one/);
 
   // the address check on its own
   assert.equal(checkHubUrl('https://hub.example.test', true), 'https://hub.example.test');
   assert.equal(checkHubUrl('https://hub.example.test:8443/', true), 'https://hub.example.test:8443');
-  assert.throws(() => checkHubUrl('https://hub.example.test'), /SIM_BAY_KEY/);
+  assert.throws(() => checkHubUrl('https://hub.example.test'), /sim:bay-key/);
   assert.equal(checkHubUrl('http://127.0.0.1:5077'), 'http://127.0.0.1:5077');
 });
 

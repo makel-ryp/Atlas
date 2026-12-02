@@ -11,6 +11,8 @@ import { join } from 'node:path';
 import { startProgram } from '../src/program.js';
 import { runBayKey } from '../../cli/bay-key-run.js';
 import { runScores } from '../../cli/scores.js';
+import { KEY_IN_ENVIRONMENT_LINE } from '../../cli/bay-key-read.js';
+import ts from 'typescript';
 import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
 import { closeAll, manualTimer, removeTemps, standIn, synth, tempDir } from './helpers.js';
@@ -258,4 +260,89 @@ test('K11. the reader the bay program and sim:scores use only reads: it imports 
     assert.equal(/bay-key-file/.test(src), false, `${user} does not import the writer`);
   }
   assert.match(readFileSync(join(HERE, '../../cli/bay-key-run.ts'), 'utf8'), /bay-key-file/);
+});
+
+// ---- round 6, sitting C: every program on the bay PC reads the key only from the key file, and each refuses SIM_BAY_KEY with the same line ----
+
+test('K12. sim:scores refuses SIM_BAY_KEY in the environment with the same line as the bay program, whether or not a key file is there, and sends nothing', async () => {
+  const dir = tempDir();
+  const file = join(dir, 'bay-key');
+  setUp(file);
+  const key = readFileSync(file, 'utf8').trim();
+  const ENV_KEY = 'ENVKEYENVKEYENVKEYENVKEYENVKEY0123456789';
+  const seen: string[] = [];
+  const s = await standIn((req, res) => {
+    seen.push(String(req.headers.authorization));
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ rounds: [], rangeShots: 0, issues: [] }));
+  });
+  // the bay program's line, and the text both programs share
+  const t = io();
+  assert.equal(startProgram(hosted(dir, file, { SIM_BAY_KEY: ENV_KEY }), t.io, { timer: manualTimer() }), undefined);
+  assert.equal(t.lines.length, 1);
+  const bayLine = t.lines[0]!.replace(/^sim collector did not start: /, '');
+  assert.equal(bayLine, KEY_IN_ENVIRONMENT_LINE, 'the bay program says the shared line');
+  for (const [what, value] of [['a key', ENV_KEY], ['white space only', '   ']] as const) {
+    for (const withFile of [true, false]) {
+      const out = await runScores({ SIM_HUB_URL: s.url, SIM_BAY: 'bay-4', SIM_BAY_KEY: value, SIM_BAY_KEY_FILE: withFile ? file : join(dir, 'no-such-file') }, []);
+      const why = `${what}, file ${withFile}`;
+      assert.equal(out.exitCode, 1, why);
+      assert.equal(out.stdout, '', why);
+      assert.equal(out.stderr, `sim:scores: ${bayLine}`, `${why}: the same line as the bay program`);
+      assert.ok(!out.stderr.includes(ENV_KEY) && !out.stderr.includes(key), why);
+    }
+  }
+  assert.deepEqual(seen, [], 'nothing was sent');
+  // an empty SIM_BAY_KEY is no setting
+  const empty = await runScores({ SIM_HUB_URL: s.url, SIM_BAY: 'bay-4', SIM_BAY_KEY: '', SIM_BAY_KEY_FILE: file }, []);
+  assert.equal(empty.exitCode, 0, empty.stderr);
+  assert.deepEqual(seen, [`Bearer ${key}`], 'the file\'s key is what sim:scores sends');
+  // the bay program's own source carries the same text (it may not import the shared constant: its imports are pinned)
+  assert.ok(readFileSync(join(HERE, '../src/program.ts'), 'utf8').includes(KEY_IN_ENVIRONMENT_LINE), 'program.ts says the shared line, word for word');
+});
+
+test('K13. no message of either program tells the user to set SIM_BAY_KEY: the only line that names it is the refusal that says to remove it', async () => {
+  const dir = tempDir();
+  const file = join(dir, 'bay-key');
+  const named = (text: string): boolean => /SIM_BAY_KEY(?!_FILE)/.test(text);
+  // every refusal and every status line of sim:scores, and the checks both programs share
+  const bodyOk = JSON.stringify({ rounds: [], rangeShots: 0, issues: [] });
+  const lines: string[] = [];
+  for (const status of [401, 403, 404, 503, 302, 418]) {
+    const s = await standIn((_req, res) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(status === 302 ? '' : bodyOk);
+    });
+    setUp(file);
+    lines.push((await runScores({ SIM_HUB_URL: s.url, SIM_BAY: 'bay-4', SIM_BAY_KEY_FILE: file }, [])).stderr);
+  }
+  lines.push((await runScores({ SIM_HUB_URL: 'http://127.0.0.1:1', SIM_BAY_KEY_FILE: file }, ['bay-4'])).stderr);
+  lines.push((await runScores({ SIM_HUB_URL: 'http://127.0.0.1:1', SIM_BAY: 'bay-4', SIM_BAY_KEY_FILE: join(dir, 'none') }, [])).stderr);
+  lines.push((await runScores({ SIM_HUB_URL: 'https://hub.example.test' }, [])).stderr);
+  lines.push((await runScores({ SIM_HUB_URL: 'http://127.0.0.1:1', SIM_BAY: 'BAY 4', SIM_BAY_KEY_FILE: file }, [])).stderr);
+  writeFileSync(file, 'SHORT\n');
+  lines.push((await runScores({ SIM_HUB_URL: 'http://127.0.0.1:1', SIM_BAY: 'bay-4', SIM_BAY_KEY_FILE: file }, [])).stderr);
+  // the bay program's refusals
+  for (const env of [
+    { SIM_HUB_URL: 'https://hub.example.test' },
+    { SIM_HUB_URL: 'http://127.0.0.1:5077', SIM_BAY: 'bay-4', SIM_BAY_KEY_FILE: join(dir, 'none') },
+    { SIM_HUB_URL: 'http://hub.example.test:5077', SIM_BAY: 'bay-4', SIM_BAY_KEY_FILE: file },
+    { SIM_HUB_URL: 'http://127.0.0.1:5077', SIM_BAY: 'BAY 4', SIM_BAY_KEY_FILE: file },
+  ]) {
+    const t = io();
+    startProgram({ SIM_GSPRO_FILE: join(dir, 'x.dat'), SIM_COLLECTOR_DATA: join(dir, 'd'), ...env }, t.io, { timer: manualTimer() });
+    lines.push(...t.lines);
+  }
+  for (const l of lines) assert.ok(l.length > 0, 'a refusal is a line');
+  for (const l of lines) assert.equal(named(l), false, `a line names SIM_BAY_KEY as a setting: ${l}`);
+  // the same in the sources of both programs: the only text that names it is the shared refusal line (and the comments that say it is refused)
+  for (const f of ['../src/collector.ts', '../src/program.ts', '../src/main.ts', '../../cli/scores.ts']) {
+    const sf = ts.createSourceFile(f, readFileSync(join(HERE, f), 'utf8'), ts.ScriptTarget.Latest, true);
+    const walk = (n: ts.Node): void => {
+      if (ts.isStringLiteralLike(n) && named(n.text) && n.text !== KEY_IN_ENVIRONMENT_LINE) assert.fail(`${f} holds a text that names SIM_BAY_KEY: ${n.text.slice(0, 90)}`);
+      if (ts.isTemplateExpression(n) && named(n.getText(sf))) assert.fail(`${f} holds a template that names SIM_BAY_KEY`);
+      ts.forEachChild(n, walk);
+    };
+    walk(sf);
+  }
 });

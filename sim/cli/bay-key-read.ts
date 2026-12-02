@@ -9,8 +9,21 @@ export type Env = Record<string, string | undefined>;
 /** The shape of a key this program can send (the same as the bay program's own check). */
 export const KEY_SHAPE = /^[A-Za-z0-9_-]{16,128}$/;
 
+/**
+ * The one line every program on the bay PC gives when SIM_BAY_KEY is set in its environment: the bay program and sim:scores read the key only
+ * from the key file, and refuse the environment. (The bay program's own check, in collector/src/program.ts, carries the same text, word for
+ * word, because its imports are pinned; a test says they are one.)
+ */
+export const KEY_IN_ENVIRONMENT_LINE =
+  'SIM_BAY_KEY is set in the environment, and this program no longer takes a key from there. Remove SIM_BAY_KEY from the environment (a key left there should be withdrawn by the owner), then start again: the key is read from the file that npm run sim:bay-key made.';
+
 /** A refusal whose text is safe to print: it holds nothing from the file and no key. */
 export class KeyFileError extends CollectorError {}
+
+/** Refuses an environment that holds SIM_BAY_KEY (anything but an empty text). The line holds nothing of the value. */
+export function refuseKeyInEnvironment(env: Env): void {
+  if (env.SIM_BAY_KEY !== undefined && env.SIM_BAY_KEY !== '') throw new KeyFileError(KEY_IN_ENVIRONMENT_LINE);
+}
 
 /**
  * Where the key file is. `SIM_BAY_KEY_FILE` names it (for tests: a test sets it on the child process it starts, never on the PC).

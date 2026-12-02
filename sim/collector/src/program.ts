@@ -41,7 +41,7 @@ export function resolveBayKey(env: Env, overrides: Partial<CollectorOptions> = {
   const wantsServer = (env.SIM_BAY !== undefined && env.SIM_BAY !== '') || (env.SIM_HUB_URL ?? '').startsWith('https:');
   if (path === undefined || !wantsServer) return undefined;
   const key = readKeyFile(path);
-  if (key === undefined) throw new CollectorError('there is no bay key file on this PC (SIM_BAY_KEY in the environment is no longer used): run npm run sim:bay-key first, then start again.');
+  if (key === undefined) throw new CollectorError('there is no bay key file on this PC: run npm run sim:bay-key first, then start again.');
   return key;
 }
 

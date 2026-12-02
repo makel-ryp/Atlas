@@ -492,5 +492,5 @@ test('M1. a key that is too short or too long is told the length rule, and the m
 test('M2. main.ts no longer says the program sends only to this PC', () => {
   const text = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
   assert.doesNotMatch(text, /sends only to this PC/);
-  assert.match(text, /SIM_BAY_KEY/);
+  assert.match(text, /sim:bay-key/);
 });

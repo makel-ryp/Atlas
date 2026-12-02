@@ -7,13 +7,13 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { RoundBook, loadRecording, runScorecard } from '../src/index.js';
 import { nodeFiles } from '../../cli/files.js';
-import { runScores, MAX_ANSWER_BYTES_SCORES } from '../../cli/scores.js';
+import { runScores as runScoresWith, MAX_ANSWER_BYTES_SCORES } from '../../cli/scores.js';
 import { createHub } from '../../hub/src/server.js';
 
 const SIM = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -24,6 +24,24 @@ const MARKER = 'LEAK-MARKER-FROM-THE-ANSWER-BODY';
 
 const servers: Server[] = [];
 const temps: string[] = [];
+
+// Round 6, sitting C: sim:scores takes the key only from the bay key file (a SIM_BAY_KEY in the environment is refused). These tests were written when the
+// key came from the environment, so each still says its key as SIM_BAY_KEY in the settings it hands in, and this helper turns that into a key file in a
+// temporary folder of its own (SIM_BAY_KEY_FILE names it, always, so the real profile's file is never looked for). Only how the key is handed changed.
+const keyDir = mkdtempSync(join(tmpdir(), 'sim-scores-keys-'));
+temps.push(keyDir);
+let keyFileNumber = 0;
+function viaKeyFile(env: Record<string, string | undefined>): Record<string, string | undefined> {
+  const out = { ...env };
+  const key = out.SIM_BAY_KEY;
+  delete out.SIM_BAY_KEY;
+  const file = join(keyDir, `key-${++keyFileNumber}`);
+  if (key !== undefined && key.trim() !== '') writeFileSync(file, `${key}
+`);
+  out.SIM_BAY_KEY_FILE = file;
+  return out;
+}
+const runScores = (env: Record<string, string | undefined>, args: readonly string[], options?: { timeoutMs?: number; maxAnswerBytes?: number }): ReturnType<typeof runScoresWith> => runScoresWith(viaKeyFile(env), args, options);
 after(async () => {
   for (const s of servers.splice(0)) await new Promise<void>((r) => { s.close(() => r()); s.closeAllConnections(); });
   for (const d of temps.splice(0)) rmSync(d, { recursive: true, force: true });
@@ -292,7 +310,6 @@ test('R8. no connection and no answer: one plain line with no address, no key an
 test('R9. the address, the bay and the key are checked by the bay program\'s own checks: each refusal is one plain line, exit 1, no request made, nothing of the key', async () => {
   const s = await standIn((_req, res) => json(res, 200, recordedView().json));
   const cases: Array<[string, Record<string, string>]> = [
-    ['a key with no bay', { SIM_HUB_URL: s.base, SIM_BAY_KEY: KEY }],
     ['a bay with no key', { SIM_HUB_URL: s.base, SIM_BAY: 'bay-4' }],
     ['a short key', { SIM_HUB_URL: s.base, SIM_BAY: 'bay-4', SIM_BAY_KEY: 'SHORTKEY' }],
     ['a key with a space', { SIM_HUB_URL: s.base, SIM_BAY: 'bay-4', SIM_BAY_KEY: KEY.slice(0, 20) + ' ' + KEY.slice(21) }],
@@ -321,7 +338,7 @@ test('R9. the address, the bay and the key are checked by the bay program\'s own
   const ok = await runScores(keyedEnv(s.base, { SIM_BAY_KEY: `  ${KEY}  ` }), []);
   assert.equal(ok.exitCode, 0, ok.stderr);
   assert.equal(s.seen[0]!.headers.authorization, `Bearer ${KEY}`);
-  const blank = await runScores({ SIM_HUB_URL: s.base, SIM_BAY_KEY: '   ' }, []);
+  const blank = await runScores({ SIM_HUB_URL: s.base }, []);
   assert.equal(blank.exitCode, 0, blank.stderr);
   assert.equal(s.seen[1]!.url, '/v0/rounds');
   assert.equal(s.seen[1]!.headers.authorization, undefined);
@@ -341,10 +358,11 @@ test('R10. arguments are never read: any argument is refused with one plain line
 });
 
 /** Runs the command as the program `npm run sim:scores` runs: one node process with tsx, in an empty folder, with only the env given. */
-function runAsProgram(env: Record<string, string>, args: string[], cwd: string): Promise<{ code: number | null; out: string; err: string }> {
+function runAsProgram(env0: Record<string, string>, args: string[], cwd: string): Promise<{ code: number | null; out: string; err: string }> {
   return new Promise((resolve) => {
     const base: NodeJS.ProcessEnv = { ...process.env };
     for (const k of Object.keys(base)) if (k.startsWith('SIM_')) delete base[k];
+    const env = viaKeyFile(env0) as Record<string, string>;
     const child = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), SCORES, ...args], { cwd, env: { ...base, ...env }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     let err = '';
