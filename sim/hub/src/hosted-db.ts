@@ -18,6 +18,13 @@ export function fingerprintOf(key: string): string {
 /** A refusal whose text is safe to print: it never carries a key, a fingerprint or an address. */
 export class KeysError extends Error {}
 
+/** The database itself refused a session setting (its own answer, not a lost connection or a deadline). Names the setting only. */
+export class SessionSettingError extends KeysError {
+  constructor(readonly setting: string) {
+    super(`the database refused the session setting ${setting}`);
+  }
+}
+
 const SCHEMA = `
 create table if not exists sim_keys (
   id bigserial primary key,
@@ -142,7 +149,10 @@ export async function applySessionLimits(c: pg.Client, l: SessionLimits, queryMs
       await q(c, 'select set_config($1, $2, false)', [name, value], queryMs, `setting ${name}`);
     } catch (e) {
       if (e instanceof DeadlineError) throw e;
-      throw new KeysError(`the database refused the session setting ${name}`);
+      // Only the database's own answer to the setting (an SQLSTATE that is not a lost connection or a stop) is a refusal.
+      const code = (e as { code?: unknown } | null)?.code;
+      if (typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) && !code.startsWith('08') && !code.startsWith('57')) throw new SessionSettingError(name);
+      throw e;
     }
   }
 }

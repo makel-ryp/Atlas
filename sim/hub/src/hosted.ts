@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto';
 import pg from 'pg';
 import { RoundBook, UnknownLayoutError, validateRecord, MAX_RECORDS, type IngestCounts, type ShotRecord } from '../../core/src/index.js';
 import { MAX_ACTIVE_POSTS } from './server.js';
-import { applySessionLimits, BAY_RE, DEFAULT_SESSION_LIMITS, DeadlineError, destroyConnection, ensureSchema, fingerprintOf, q, sessionSettings, WRITER_LOCK_KEY, type SessionLimits } from './hosted-db.js';
+import { applySessionLimits, BAY_RE, SessionSettingError, DEFAULT_SESSION_LIMITS, DeadlineError, destroyConnection, ensureSchema, fingerprintOf, q, sessionSettings, WRITER_LOCK_KEY, type SessionLimits } from './hosted-db.js';
 
 export type HostedState = 'waiting' | 'loading' | 'ready' | 'ending';
 
@@ -514,6 +514,16 @@ export function createHosted(options: HostedOptions): Hosted {
       await load(writer);
       if (!closing && state === 'loading') setState('ready');
     } catch (e) {
+      if (e instanceof SessionSettingError) {
+        // Not a passing trouble: this database cannot run this server (the floor is Postgres 14, for idle_session_timeout). Trying again
+        // would show a server that looks well and is never ready, so it says so once and ends. The platform's restart policy starts it
+        // again, which shows the same line; a deploy that never turns healthy leaves the earlier one in place.
+        warn(`hosted: the database refused the session setting ${e.setting}; this server needs Postgres 14 or later`);
+        dropWriter();
+        setState('ending');
+        if (!closing) exitTimer = setTimeout(() => exit(1), 100);
+        return;
+      }
       if (holding) {
         fatal('could not read the posts back', e);
         return;
