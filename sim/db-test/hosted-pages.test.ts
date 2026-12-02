@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import pg from 'pg';
-import { copies, admin, closeAll, expectedView, getRounds, newKey, startHosted, STREAM_A, withDatabase, type Running } from './hosted-helper.js';
+import { copies, admin, closeAll, expectEnd, expectedView, getRounds, newKey, startHosted, STREAM_A, until, withDatabase, type Running } from './hosted-helper.js';
 import type { ShotRecord } from '../core/src/index.js';
 
 const MIB = 1024 * 1024;
@@ -146,6 +146,60 @@ test('PG3. with a statement_timeout that one 200-post page of these posts would 
       assert.ok(pages.length >= 14, `the posts came in ${pages.length} pages`);
       assert.ok(!run.lines.warn.some((l) => /could not read the posts back/.test(l)));
       assert.ok(run.lines.log.includes('hosted: ready, 120 posts read back for 1 bays'));
+    } finally {
+      await closeAll(run);
+      await c.end();
+    }
+  });
+});
+
+// ---- round 7, sitting C, item 4 ----
+
+test('PG4. the page budget the service really runs with: a server started with no page option (as main.ts starts it) reports 200 posts and 32 MiB, and reads posts over that budget in pages that hold no more', { timeout: 300_000 }, async () => {
+  await withDatabase(async (db) => {
+    const c = await admin(db);
+    let run: Running | undefined;
+    try {
+      // five posts of about 7.6 MiB: 38 MiB in all, over the 32 MiB budget, so a server that really pages by the default reads them in at least two pages
+      const lists = Array.from({ length: 5 }, (_, i) => [record(i, 8_000_000)]);
+      await putPosts(c, 'bay-big', lists);
+      const pages: Array<{ posts: number; bytes: number }> = [];
+      // no readBackPageBytes: the options main.ts passes (the database address and the port) leave the page budget to the server's own default
+      run = await startHosted(db, { hooks: { page: (p) => pages.push(p) } }, false);
+      await run.hosted.whenReady();
+      assert.deepEqual(run.hosted.readBackPage(), { posts: 200, bytes: 32 * MIB }, 'what the server reports for its read-back page: 200 posts and 32 MiB');
+      assert.ok(pages.length >= 2, `the posts were read in ${pages.length} page(s): the default budget cuts them`);
+      for (const p of pages) assert.ok(p.bytes <= 32 * MIB || p.posts === 1, `a page of ${p.posts} posts holds ${p.bytes} bytes, over the default budget`);
+      assert.equal(pages.reduce((n, p) => n + p.posts, 0), 5);
+    } finally {
+      await closeAll(run);
+      await c.end();
+    }
+  });
+});
+
+test('PG5. a page that cannot be read inside the statement_timeout ends the server with exit 1 and the very line the papers tell the operator to look for, the SQLSTATE included', { timeout: 300_000 }, async () => {
+  await withDatabase(async (db) => {
+    const c = await admin(db);
+    let run: Running | undefined;
+    try {
+      const lists = Array.from({ length: 120 }, (_, i) => [record(i, 1_000_000)]);
+      await putPosts(c, 'bay-big', lists);
+      // the limit is set from what the whole read costs here (the least of three tries), as PG3 does, and a budget above the limit puts every post into one page
+      const everything = 'select seq, bay, stream, records from sim_posts where seq > 0::bigint order by seq limit 200';
+      let whole = Infinity;
+      for (let i = 0; i < 3; i++) {
+        const t0 = Date.now();
+        await c.query(everything);
+        whole = Math.min(whole, Date.now() - t0);
+      }
+      assert.ok(whole >= 60, `reading all 120 posts at once takes ${whole} ms here, enough to set a limit under`);
+      const statementMs = Math.floor(whole / 2);
+      run = await startHosted(db, { readBackPageBytes: 1000 * MIB, session: { statementMs } }, false);
+      expectEnd(run); // the page is cancelled by the database, on purpose
+      await until('the server to end', () => run!.exits.length > 0, 60_000);
+      assert.deepEqual(run.exits, [1]);
+      assert.deepEqual(run.lines.warn.filter((l) => /could not read the posts back/.test(l)), ['hosted server is ending: could not read the posts back (57014)']);
     } finally {
       await closeAll(run);
       await c.end();
