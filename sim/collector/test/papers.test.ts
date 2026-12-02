@@ -223,8 +223,8 @@ test('P8. B1-r3: the uplink a post up to the cut needs is worked out from the co
   }
 });
 
-test('P9. B3-r3: the papers say only that the key command makes keys that begin with a letter or a digit, so they are plain to type; no reason about setx and no instruction to withdraw a key', () => {
-  assert.ok(flat(RAILWAY).includes('the key command makes keys that begin with a letter or a digit, so they are plain to type'));
+test('P9. B3-r3: the papers say only that the set-up command makes keys that begin with a letter or a digit, so they are plain to type; no reason about setx and no instruction to withdraw a key', () => {
+  assert.ok(flat(RAILWAY).includes('the set-up command makes keys that begin with a letter or a digit, so they are plain to type'));
   assert.ok(flat(API).includes('begins with a letter or a digit'));
   for (const [name, paper] of [['RAILWAY.md', flat(RAILWAY)], ['API.md', flat(API)], ['hub README', flat(HUB)], ['collector README', flat(COLLECTOR)]] as const) {
     assert.equal(/take a word that begins with/i.test(paper), false, `${name}: no reason about Windows commands taking a word that begins with a dash`);

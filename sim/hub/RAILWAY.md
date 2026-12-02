@@ -163,7 +163,7 @@ npm run keys -- withdraw <bay> [<number>]
 too short, too long or not hexadecimal, one that is already enrolled (for any bay), and the bay name `zz-check`, which only the readiness check may hold a key for. It prints the bay, the key
 number and the check value, never more: `key <n> enrolled for bay <bay>, check value <8 characters>.` The server keeps only fingerprints, so a lost key is withdrawn and a new one made on the bay PC.
 A bay can hold two live keys, so a new key can be in use before the old one is withdrawn; with two, `withdraw` needs the number from `list`. A withdrawn key is refused from the
-next request on, with no restart. (`make <bay>` still exists for the tests: it prints a key in your shell, so it is not the way to make a bay's key. Do not use it for a bay; the key command makes keys that begin with a letter or a digit, so they are plain to type; the set-up command does the same, and a server takes a key that begins with `-` or `_` all the same.)
+next request on, with no restart. (`npm run keys -- make` was removed: the key command makes no key and prints none; the set-up command makes keys that begin with a letter or a digit, so they are plain to type, and a server takes a key that begins with `-` or `_` all the same.)
 
 **e. Check the check value.** `list` shows, beside each key, its number, its check value and its dates, never a key and never a whole
 fingerprint. Compare the check value on the line you just enrolled with the one the bay PC printed. (The check value is not a credential:

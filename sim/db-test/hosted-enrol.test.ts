@@ -43,6 +43,7 @@ test('E1. add takes only a full fingerprint of the right shape, never a repeat, 
   await withDatabase(async (db) => {
     const c = await admin(db);
     const dir = mkdtempSync(join(tmpdir(), 'sim-enrol-test-'));
+    const made: string[] = [dir];
     try {
       const pc = bayPc(dir);
       const fp = pc.fingerprint;
@@ -88,8 +89,10 @@ test('E1. add takes only a full fingerprint of the right shape, never a repeat, 
       assert.equal(afterWithdraw.code, 1);
 
       // the reserved bay, by every hand route
-      const other = bayPc(mkdtempSync(join(tmpdir(), 'sim-enrol-test-')));
-      for (const argv of [['add', 'zz-check', other.fingerprint], ['make', 'zz-check'], ['withdraw', 'zz-check'], ['withdraw', 'zz-check', '1']]) {
+      const otherDir = mkdtempSync(join(tmpdir(), 'sim-enrol-test-'));
+      made.push(otherDir);
+      const other = bayPc(otherDir);
+      for (const argv of [['add', 'zz-check', other.fingerprint], ['withdraw', 'zz-check'], ['withdraw', 'zz-check', '1']]) {
         const r = await keys(db, ...argv);
         note(r);
         assert.equal(r.code, 1, argv.join(' '));
@@ -115,7 +118,27 @@ test('E1. add takes only a full fingerprint of the right shape, never a repeat, 
       assert.match(text, new RegExp(`bay bay-4  key 1  check ${pc.check}  made .* withdrawn`));
       assert.ok(!text.includes(fp) && !text.includes(other.fingerprint));
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      for (const d of made) rmSync(d, { recursive: true, force: true });
+      await c.end();
+    }
+  });
+});
+
+test('E7. keys make is gone: an unknown command, refused with the usage, no key is printed and nothing is made (the key command makes no key; the bay PC does)', { timeout: 120_000 }, async () => {
+  await withDatabase(async (db) => {
+    const c = await admin(db);
+    try {
+      for (const argv of [['make', 'bay-4'], ['make', 'zz-check'], ['make']]) {
+        const r = await keys(db, ...argv);
+        assert.equal(r.code, 2, argv.join(' '));
+        assert.deepEqual(r.out, [], 'nothing on the screen but the usage');
+        assert.equal(r.err.length, 1);
+        assert.match(r.err[0]!, /^usage: /);
+        assert.equal(/make/.test(r.err[0]!), false, 'the usage does not offer it');
+        assert.equal(/[A-Za-z0-9_-]{43}/.test(r.out.join('') + r.err.join('')), false, 'no key-shaped text is printed');
+      }
+      assert.equal((await c.query('select count(*) as n from sim_keys')).rows[0]!.n, '0', 'no key was made');
+    } finally {
       await c.end();
     }
   });

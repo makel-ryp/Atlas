@@ -1,5 +1,5 @@
 // The hosted server's database: its tables, and the bay keys. Only this module and hosted.ts speak SQL.
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import type pg from 'pg';
 
 /** A bay's name: lower-case letters, digits and hyphens, 1 to 32 characters. */
@@ -169,18 +169,6 @@ export async function applySessionLimits(c: pg.Client, l: SessionLimits, queryMs
       throw e;
     }
   }
-}
-
-/** Makes a key for a bay and returns it. Nothing can print it again: only its fingerprint is kept. */
-export async function makeKey(c: pg.Client, bay: string): Promise<{ number: number; key: string }> {
-  if (!BAY_RE.test(bay)) throw new KeysError('a bay name is 1 to 32 characters: lower-case letters, digits and hyphens');
-  if (bay === CHECK_BAY) throw new KeysError(RESERVED_LINE);
-  // A key made here begins with a letter or a digit, so that it is plain to type. A key is made again until its first character is one (about one in thirty-two
-  // is made again). Keys already made stay valid, whatever their first character; the server's check is unchanged.
-  let key = randomBytes(32).toString('base64url');
-  while (!/^[A-Za-z0-9]/.test(key)) key = randomBytes(32).toString('base64url');
-  const r = await c.query('insert into sim_keys (bay, fingerprint) values ($1, $2) returning id', [bay, fingerprintOf(key)]);
-  return { number: Number((r.rows[0] as { id: string }).id), key };
 }
 
 /**

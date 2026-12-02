@@ -6,8 +6,9 @@ import net from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { admin, closeAll, copies, getRounds, postCount, postShots, raw, startHosted, STREAM_A, tablesText, urlOf, withDatabase } from './hosted-helper.js';
-import { fingerprintOf, makeKey, withdrawKey } from '../hub/src/hosted-db.js';
+import { admin, closeAll, copies, enrolKey, getRounds, postCount, postShots, raw, startHosted, STREAM_A, tablesText, urlOf, withDatabase } from './hosted-helper.js';
+import { fingerprintOf, withdrawKey } from '../hub/src/hosted-db.js';
+import { makeKeyText } from '../cli/bay-key-file.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SIM = join(HERE, '..');
@@ -29,8 +30,8 @@ test('1. no key, a wrong key, a withdrawn key and a fingerprint used as a key ar
     const c = await admin(db);
     const run = await startHosted(db);
     try {
-      const good = await makeKey(c, 'bay-4');
-      const old = await makeKey(c, 'bay-4');
+      const good = await enrolKey(c, 'bay-4');
+      const old = await enrolKey(c, 'bay-4');
       await withdrawKey(c, 'bay-4', old.number);
       const fp = ((await c.query('select fingerprint from sim_keys where id = $1', [good.number])).rows[0] as { fingerprint: string }).fingerprint;
       const before = await tablesText(c);
@@ -109,29 +110,30 @@ test('2. bay 4\'s key on bay 5\'s address is 403 and writes nothing; a good key 
 });
 
 async function newKeyFor(c: import('pg').Client, bay: string): Promise<string> {
-  return (await makeKey(c, bay)).key;
+  return (await enrolKey(c, bay)).key;
 }
 
-test('9. the key command prints the key once; no table holds it; list shows neither key nor fingerprint; withdraw makes the next request 401', { timeout: 300_000 }, async () => {
+test('9. the key command enrols a bay PC\'s fingerprint and never shows a key (it makes none); no table holds the key; list shows neither key nor fingerprint; withdraw makes the next request 401', { timeout: 300_000 }, async () => {
   await withDatabase(async (db) => {
     const c = await admin(db);
     const run = await startHosted(db);
     const url = urlOf(db);
     try {
-      const made = keysCommand(url, 'make', 'bay-9');
+      // the bay PC makes the key; only its fingerprint comes to the key command
+      const key = makeKeyText();
+      const fp = fingerprintOf(key);
+      const made = keysCommand(url, 'add', 'bay-9', fp);
       assert.equal(made.code, 0, made.err);
-      const key = made.out.split(/\r?\n/).map((l) => l.trim()).find((l) => /^[A-Za-z0-9_-]{43}$/.test(l));
-      assert.ok(key, 'the key is printed');
-      assert.equal(made.out.split(key as string).length - 1, 1, 'the key is printed once');
-      assert.equal(made.err.includes(key as string), false);
-      const fp = fingerprintOf(key as string);
-      assert.equal((await tablesText(c)).includes(key as string), false, 'no table holds the key');
+      assert.equal(made.out.includes(key), false, 'the command never shows a key');
+      assert.equal(made.out.includes(fp), false, 'nor the whole fingerprint');
+      assert.equal(made.err.includes(key), false);
+      assert.equal((await tablesText(c)).includes(key), false, 'no table holds the key');
       assert.ok((await tablesText(c)).includes(fp), 'the fingerprint is what is kept');
 
       const listed = keysCommand(url, 'list');
       assert.equal(listed.code, 0, listed.err);
       assert.ok(listed.out.includes('bay-9'));
-      for (const secret of [key as string, fp]) {
+      for (const secret of [key, fp]) {
         assert.equal(listed.out.includes(secret), false);
         assert.equal(listed.err.includes(secret), false);
       }
@@ -139,9 +141,9 @@ test('9. the key command prints the key once; no table holds it; list shows neit
       assert.equal((await postShots(run.base, 'bay-9', key, STREAM_A, 1, copies[0]!.records)).status, 200);
 
       // a second live key for the bay: withdraw must now say which
-      const second = keysCommand(url, 'make', 'bay-9');
-      const key2 = second.out.split(/\r?\n/).map((l) => l.trim()).find((l) => /^[A-Za-z0-9_-]{43}$/.test(l)) as string;
-      assert.ok(key2);
+      const key2 = makeKeyText();
+      const second = keysCommand(url, 'add', 'bay-9', fingerprintOf(key2));
+      assert.equal(second.code, 0, second.err);
       assert.equal((await postShots(run.base, 'bay-9', key2, STREAM_A, 2, copies[1]!.records)).status, 200, 'a second key for the same bay works');
       const vague = keysCommand(url, 'withdraw', 'bay-9');
       assert.notEqual(vague.code, 0);
@@ -158,7 +160,13 @@ test('9. the key command prints the key once; no table holds it; list shows neit
         assert.equal(out.includes(url), false);
         assert.equal(out.includes(db.password), false);
       }
-      assert.notEqual(keysCommand(url, 'make', 'Bad Bay!').code, 0);
+      assert.notEqual(keysCommand(url, 'add', 'Bad Bay!', fp).code, 0);
+      // make is gone: an unknown command, refused with the usage, and it prints no key
+      const gone2 = keysCommand(url, 'make', 'bay-9');
+      assert.equal(gone2.code, 2);
+      assert.equal(gone2.out, '');
+      assert.equal(/[A-Za-z0-9_-]{43}/.test(gone2.out + gone2.err), false, 'no key is printed');
+      assert.equal(/\bmake\b/.test(gone2.err.replace(/^usage:.*$/m, '')), false);
       assert.notEqual(keysCommand(url, 'frobnicate').code, 0);
     } finally {
       await closeAll(run);
@@ -171,10 +179,10 @@ test('10. nothing the server or the command prints holds a key, a fingerprint, t
   await withDatabase(async (db) => {
     const c = await admin(db);
     const url = urlOf(db);
-    const made = keysCommand(url, 'make', 'bay-10');
-    const key = made.out.split(/\r?\n/).map((l) => l.trim()).find((l) => /^[A-Za-z0-9_-]{43}$/.test(l)) as string;
-    assert.ok(key);
+    const key = makeKeyText();
     const fp = fingerprintOf(key);
+    const made = keysCommand(url, 'add', 'bay-10', fp);
+    assert.equal(made.code, 0, made.err);
     const uniqueName = `ZZTEST-UNIQUE-${randomUUID()}`;
     const uniqueGuid = randomUUID();
     const run = await startHosted(db, {
@@ -204,7 +212,7 @@ test('10. nothing the server or the command prints holds a key, a fingerprint, t
       for (const secret of [fp, uniqueName, uniqueGuid, url, db.password, `127.0.0.1:${db.port}`, `:${db.port}/`]) {
         assert.equal(everything.includes(secret), false, `printed text holds ${secret.slice(0, 12)}...`);
       }
-      // the key is shown once by the command that makes it, and in nothing else
+      // the key is shown by nothing: the key command never sees it
       assert.equal(run.lines.all().join('\n').includes(key), false);
       assert.equal(made.err.includes(key), false);
     } finally {

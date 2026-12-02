@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { loadRecording, RoundBook, type Copy, type ShotRecord } from '../core/src/index.js';
 import { createHosted, type Hosted, type HostedOptions } from '../hub/src/hosted.js';
-import { ensureSchema, makeKey } from '../hub/src/hosted-db.js';
+import { addKey, ensureSchema, fingerprintOf } from '../hub/src/hosted-db.js';
+import { makeKeyText } from '../cli/bay-key-file.js';
 import { startTestDb, type TestDb } from './helper.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -63,8 +64,18 @@ export async function admin(db: TestDb): Promise<pg.Client> {
   return c;
 }
 
+/**
+ * A test key made the way a bay PC makes one: the set-up command's key maker makes the bytes, in memory, and only the fingerprint is enrolled, through
+ * the library call that `npm run keys -- add` uses. The key itself is never printed or written anywhere.
+ */
+export async function enrolKey(c: pg.Client, bay: string): Promise<{ number: number; key: string }> {
+  const key = makeKeyText();
+  const added = await addKey(c, bay, fingerprintOf(key), 10_000);
+  return { number: added.number, key };
+}
+
 export async function newKey(c: pg.Client, bay: string): Promise<string> {
-  return (await makeKey(c, bay)).key;
+  return (await enrolKey(c, bay)).key;
 }
 
 /** The whole text of the three tables, for "nothing was written" and "the key is in no table". */

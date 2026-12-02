@@ -38,10 +38,10 @@ Read from the environment:
   made by `npm run sim:bay-key` on the bay PC ([RAILWAY.md](../hub/RAILWAY.md), step 7), which makes the 32 random bytes itself, never shows
   them and prints only the full fingerprint and its first 8 characters. With a bay (or an `https` address) the program reads the file at start and
   posts to `/v1/bays/<bay>/shots`, sending the key as `Authorization: Bearer`; without either it posts to `/v0/shots` as it always did.
-  **`SIM_BAY_KEY` in the environment is refused at start** (one plain line; it is read by tests through an option of the program, never from the environment), and so is a missing, empty or misshapen file (a line that holds nothing of the file).
+  **`SIM_BAY_KEY` in the environment is refused at start**, by this program and by `sim:scores` alike (one plain line, the same for both; it is read by tests through an option of the program, never from the environment), and so is a missing, empty or misshapen file (a line that holds nothing of the file).
   The program never writes the key anywhere: the one file is written only by the set-up command, never by this program, and the key is never in the data folder, a log,
-  the screen, `sent.json` or an error. A key that is not 16 to 128 of letters, digits, `-` and `_` is not one this program can send; `sim:scores` still checks one it is handed with
-  `SIM_BAY_KEY is not a key this program can send: a key is 16 to 128 characters, letters, digits, - and _ only.`
+  the screen, `sent.json` or an error. A key that is not 16 to 128 of letters, digits, `-` and `_` is not one this program can send; `sim:scores` reads the same file and refuses `SIM_BAY_KEY` in its environment with the same line; the shared check says
+  `the bay key is not one this program can send: a key is 16 to 128 characters, letters, digits, - and _ only.`
   On Windows `setx` is how the other settings are kept across a restart ([RAILWAY.md](../hub/RAILWAY.md), step 8); the key is not one of them. The file can be read by that user, the administrators and SYSTEM, and by any
   program that user runs: keep the PC's Windows user to those who may send for this bay. A key that may have been seen is withdrawn by the owner and a new one made on the bay PC.
 - `SIM_COLLECTOR_DATA`: its own folder for the copy, the outbox, the record of what was sent, the
