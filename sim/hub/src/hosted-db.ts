@@ -147,9 +147,40 @@ export interface SessionLimits {
    * A database that cannot hold it (a Windows one) takes the setting and reads it back as 0.
    */
   tcpUserTimeoutMs: number;
+  /**
+   * The database's own deadline for any one statement of this session (Postgres, every platform). A statement still running or waiting inside the database
+   * after our side has given up (its process gone, its socket silent) is cancelled by the database itself after this long. Default 5 000 ms: the post's and
+   * the ping's own deadline, so one number names the slow-but-healthy limit. A read-back page at start must be read in less than this.
+   */
+  statementMs: number;
+  /**
+   * The database's own deadline for waiting on a lock (statement_timeout counts lock waits too; this is the shorter, specific one). A healthy writer is the only
+   * writer and waits for no lock, so any lock wait is a fault, and it is ended early and with its own error. Default 3 000 ms.
+   */
+  lockMs: number;
+  /**
+   * How often the database looks, while a statement runs or waits, whether the client's socket has been closed (Postgres 14 or later; LINUX ONLY: a Windows
+   * database refuses any value but 0, and then this server runs without it and says so). A writer whose process is gone is noticed within this time, and its
+   * session and lock are let go, instead of at the statement's deadline. Default 2 000 ms. It cannot see a network that silently stops carrying packets: the
+   * other limits are for that.
+   */
+  connectionCheckMs: number;
 }
 
-export const DEFAULT_SESSION_LIMITS: SessionLimits = { idleSessionMs: 15_000, idleInTransactionMs: 10_000, keepaliveIdleS: 10, keepaliveIntervalS: 5, keepaliveCount: 3, tcpUserTimeoutMs: 15_000 };
+export const DEFAULT_SESSION_LIMITS: SessionLimits = {
+  idleSessionMs: 12_000,
+  idleInTransactionMs: 10_000,
+  keepaliveIdleS: 10,
+  keepaliveIntervalS: 5,
+  keepaliveCount: 3,
+  tcpUserTimeoutMs: 15_000,
+  statementMs: 5000,
+  lockMs: 3000,
+  connectionCheckMs: 2000,
+};
+
+/** The one setting a database may legitimately be unable to hold (a Windows build refuses client_connection_check_interval): it is skipped, never a floor. */
+export const OPTIONAL_SETTINGS: readonly string[] = ['client_connection_check_interval'];
 
 /** The settings a session of the writer sets on itself, name and value, in the order they are set. */
 export function sessionSettings(l: SessionLimits): Array<[string, string]> {
@@ -160,11 +191,18 @@ export function sessionSettings(l: SessionLimits): Array<[string, string]> {
     ['tcp_user_timeout', String(l.tcpUserTimeoutMs)],
     ['idle_in_transaction_session_timeout', String(l.idleInTransactionMs)],
     ['idle_session_timeout', String(l.idleSessionMs)],
+    ['statement_timeout', String(l.statementMs)],
+    ['lock_timeout', String(l.lockMs)],
+    ['client_connection_check_interval', String(l.connectionCheckMs)],
   ];
 }
 
-/** Sets them on this session (each is allowed per session). A setting the database refuses is a plain error naming it. */
-export async function applySessionLimits(c: pg.Client, l: SessionLimits, queryMs: number): Promise<void> {
+/**
+ * Sets them on this session (each is allowed per session). A setting the database refuses is a plain error naming it, except an optional one
+ * (client_connection_check_interval, which a Windows database cannot hold): that one is skipped, and its name is returned so the server can say so.
+ */
+export async function applySessionLimits(c: pg.Client, l: SessionLimits, queryMs: number): Promise<string[]> {
+  const skipped: string[] = [];
   for (const [name, value] of sessionSettings(l)) {
     try {
       await q(c, 'select set_config($1, $2, false)', [name, value], queryMs, `setting ${name}`);
@@ -172,10 +210,17 @@ export async function applySessionLimits(c: pg.Client, l: SessionLimits, queryMs
       if (e instanceof DeadlineError) throw e;
       // Only the database's own answer to the setting (an SQLSTATE that is not a lost connection or a stop) is a refusal.
       const code = (e as { code?: unknown } | null)?.code;
-      if (typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) && !code.startsWith('08') && !code.startsWith('57')) throw new SessionSettingError(name);
+      if (typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) && !code.startsWith('08') && !code.startsWith('57')) {
+        if (OPTIONAL_SETTINGS.includes(name)) {
+          skipped.push(name);
+          continue;
+        }
+        throw new SessionSettingError(name);
+      }
       throw e;
     }
   }
+  return skipped;
 }
 
 /**
@@ -234,6 +279,12 @@ export async function enrolCheckKey(c: pg.Client, fingerprint: string, ms: numbe
 export async function withdrawCheckKeys(c: pg.Client, ms: number): Promise<number> {
   const r = await q(c, 'update sim_keys set withdrawn = now() where bay = $1 and withdrawn is null', [CHECK_BAY], ms, 'withdrawing the check key');
   return r.rowCount ?? 0;
+}
+
+/** For the readiness check only: how many keys for the reserved bay are live now, read from the table (the proof that a withdrawal took effect). */
+export async function liveCheckKeys(c: pg.Client, ms: number): Promise<number> {
+  const r = await q(c, 'select count(*) as n from sim_keys where bay = $1 and withdrawn is null', [CHECK_BAY], ms, 'looking for a live check key');
+  return Number((r.rows[0] as { n: string }).n);
 }
 
 export interface KeyRow {

@@ -95,3 +95,40 @@ test('D3. the guard bites: a bare lock try, a bare settings call, a bare read-ba
   assert.deepEqual(queryUses(real), []);
   assert.equal(queryUses(mutated).length, 1);
 });
+
+// Round 7 (the outside reviewer's P2): the bound on "a dead writer's lock is let go and a second copy takes it" is a SUM, case by case, of the database's own
+// settings and the second copy's next try. The sum is computed here from the defaults the server runs with, so a paper cannot keep a number the settings do not give.
+import { DEFAULT_SESSION_LIMITS, sessionSettings } from '../src/hosted-db.js';
+
+const SECOND_COPY_TRIES_EVERY_MS = 2000;
+const CLAIM_MS = 20_000;
+
+/** The cases of a writer's session outliving its process, and the bound each gives (ms) from the moment the writer was last known to be alive. */
+export function boundsOf(l: typeof DEFAULT_SESSION_LIMITS): Record<string, number> {
+  const retry = SECOND_COPY_TRIES_EVERY_MS;
+  return {
+    'idle': l.idleSessionMs + retry,
+    'idle in a transaction': l.idleInTransactionMs + retry,
+    'sending an answer nobody acknowledges': l.tcpUserTimeoutMs + retry,
+    // running or waiting: the statement ends at its deadline (the longer of the two: a lock wait is also a statement), and what is left is idle
+    'running or waiting, inside a transaction (a post write), with the aborted-transaction tail': l.statementMs + l.idleInTransactionMs + retry,
+    'running or waiting, outside a transaction (the ping, a read-back page), with the idle tail': l.statementMs + l.idleSessionMs + retry,
+  };
+}
+
+test('D4. the bound of every case is the sum of the settings the server runs with, and none is over the 20 seconds the papers claim', () => {
+  const b = boundsOf(DEFAULT_SESSION_LIMITS);
+  assert.deepEqual(Object.values(b), [14_000, 12_000, 17_000, 17_000, 19_000], 'the numbers the papers give: 14, 12, 17, 17 and 19 seconds');
+  assert.equal(Object.keys(b).length, 5);
+  for (const [name, ms] of Object.entries(b)) assert.ok(ms <= CLAIM_MS, `${name}: ${ms} ms is over the ${CLAIM_MS} ms the papers claim`);
+  // lock_timeout is the shorter, specific limit: it is under the statement's, so a lock wait ends no later than any other statement
+  assert.ok(DEFAULT_SESSION_LIMITS.lockMs < DEFAULT_SESSION_LIMITS.statementMs);
+  // the statement limit is the post's and the ping's own deadline (one number: the slow-but-healthy limit); the settings are really asked for
+  assert.equal(DEFAULT_SESSION_LIMITS.statementMs, 5000);
+  const asked = Object.fromEntries(sessionSettings(DEFAULT_SESSION_LIMITS));
+  assert.equal(asked.statement_timeout, '5000');
+  assert.equal(asked.lock_timeout, '3000');
+  assert.equal(asked.client_connection_check_interval, '2000');
+  // negative: a setting that would break a case's bound is seen (the sum is not a constant)
+  assert.ok(boundsOf({ ...DEFAULT_SESSION_LIMITS, idleSessionMs: 15_000 })['running or waiting, outside a transaction (the ping, a read-back page), with the idle tail']! > CLAIM_MS, 'idle_session_timeout 15 s with a 5 s statement would give 22 s');
+});

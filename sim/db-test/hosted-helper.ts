@@ -85,6 +85,9 @@ export async function startHosted(db: TestDb, extra: Partial<HostedOptions> = {}
     warn: (l) => lines.warn.push(l),
     exit: (code) => exits.push(code),
     ...extra,
+    // The database's own statement and lock deadlines are roomy here for the same reason (round 7): these tests are about other things. A test that is about
+    // the defaults passes `session: undefined` and gets the server's own; a test that sets a `session` gets its numbers, with these two roomy unless it names them.
+    session: 'session' in extra && extra.session === undefined ? undefined : { statementMs: 60_000, lockMs: 60_000, ...extra.session },
   });
   const a = await hosted.listen();
   const running: Running = { hosted, base: `http://${a.host}:${a.port}`, lines, exits };

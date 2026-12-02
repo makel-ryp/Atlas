@@ -190,6 +190,7 @@ export function createHosted(options: HostedOptions): Hosted {
   const healthDeadlineMs = options.healthDeadlineMs ?? 3000;
   const schemaMs = options.schemaDeadlineMs ?? 15_000;
   const sessionLimits: SessionLimits = { ...DEFAULT_SESSION_LIMITS, ...options.session };
+  let heldNoted = false;
   const wantedPort = options.port ?? 8080;
   const wantedHost = options.host ?? '0.0.0.0';
 
@@ -514,6 +515,17 @@ export function createHosted(options: HostedOptions): Hosted {
         writer = w;
         await applySessionLimits(w, sessionLimits, queryMs);
         settingsTaken = true;
+        if (!heldNoted) {
+          // Which of the two platform-bound limits this database really holds, read back from the database itself: the deploy log is where the owner sees it.
+          heldNoted = true;
+          const r = await q(w, "select name, setting from pg_settings where name in ('tcp_user_timeout', 'client_connection_check_interval')", undefined, queryMs, 'reading the session limits');
+          const got = Object.fromEntries((r.rows as Array<{ name: string; setting: string }>).map((x) => [x.name, x.setting]));
+          const holds = (name: string, asked: number): string => (asked > 0 && got[name] === String(asked) ? 'held' : 'NOT held');
+          log(
+            `hosted: session limits: tcp_user_timeout ${holds('tcp_user_timeout', sessionLimits.tcpUserTimeoutMs)}, client_connection_check_interval ${holds('client_connection_check_interval', sessionLimits.connectionCheckMs)} ` +
+              '(a limit the database does not hold is not in force; the other limits are)',
+          );
+        }
         await ensureSchema(w, { deadlineMs: schemaMs, queryMs });
         log('hosted: connected to the database, waiting for the writer lock');
       }

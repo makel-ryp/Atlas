@@ -193,7 +193,7 @@ test('H5. the writer session sets its own keepalives and its own timeouts, and t
     let run: Running | undefined;
     let holder: pg.Client | undefined;
     try {
-      run = await startHosted(db, { ...quick, session: { idleSessionMs: 7000, idleInTransactionMs: 6000, keepaliveIdleS: 11, keepaliveIntervalS: 4, keepaliveCount: 5, tcpUserTimeoutMs: 12_000 } });
+      run = await startHosted(db, { ...quick, session: { idleSessionMs: 7000, idleInTransactionMs: 6000, keepaliveIdleS: 11, keepaliveIntervalS: 4, keepaliveCount: 5, tcpUserTimeoutMs: 12_000, statementMs: 4000, lockMs: 2500, connectionCheckMs: 0 } });
       // with nothing set, a server runs with the documented defaults
       const { createHosted } = await import('../hub/src/hosted.js');
       const d = createHosted({ databaseUrl: 'postgres://unused' }).deadlines();
@@ -204,6 +204,10 @@ test('H5. the writer session sets its own keepalives and its own timeouts, and t
       assert.equal(s.tcp_keepalives_count, '5');
       assert.equal(s.idle_in_transaction_session_timeout, '6000');
       assert.equal(s.idle_session_timeout, '7000');
+      // round 7: the database's own deadline for a statement still running or waiting inside it, and for a lock wait
+      assert.equal(s.statement_timeout, '4000');
+      assert.equal(s.lock_timeout, '2500');
+      assert.equal(s.client_connection_check_interval, '0');
       // F1-r6: the writer session also asks for tcp_user_timeout (Postgres 12 or later, under the floor), so that a session stuck SENDING to a dead writer is dropped.
       // It is a Linux setting: whether this database can hold it is asked of the database itself, and the test says plainly which it is.
       assert.equal(DEFAULT_SESSION_LIMITS.tcpUserTimeoutMs, 15_000, 'the default is 15 s');
@@ -413,32 +417,195 @@ test('H9. a pool connection dropped hard while a key lookup is in flight is a 50
   });
 });
 
-test('H10. the session settings the server runs with, nothing set, are exactly the six numbers the papers give (and the writer session holds them)', { timeout: 120_000 }, async () => {
+test('H10. the session settings the server runs with, nothing set, are exactly the nine numbers the papers give (and the writer session holds them)', { timeout: 120_000 }, async () => {
   await withDatabase(async (db) => {
     const c = await admin(db);
     let run: Running | undefined;
     try {
-      // no `session` option: this is the server as the service runs it (the helper hands in deadlines, never session settings)
-      run = await startHosted(db);
-      // what the server asks for (keepalives 10 s / 5 s / 3 probes, a transaction idle 10 s, a session idle 15 s, tcp_user_timeout 15 s): the papers' numbers, in words
+      // `session: undefined`: this is the server as the service runs it (the helper hands in deadlines, and roomy statement and lock deadlines unless told not to)
+      run = await startHosted(db, { session: undefined });
+      // what the server asks for (keepalives 10 s / 5 s / 3 probes, a transaction idle 10 s, a session idle 12 s, tcp_user_timeout 15 s, a statement 5 s, a lock wait 3 s,
+      // the connection check every 2 s): the papers' numbers, in words
       assert.deepEqual(run.hosted.sessionAsked(), [
         ['tcp_keepalives_idle', '10'],
         ['tcp_keepalives_interval', '5'],
         ['tcp_keepalives_count', '3'],
         ['tcp_user_timeout', '15000'],
         ['idle_in_transaction_session_timeout', '10000'],
-        ['idle_session_timeout', '15000'],
+        ['idle_session_timeout', '12000'],
+        ['statement_timeout', '5000'],
+        ['lock_timeout', '3000'],
+        ['client_connection_check_interval', '2000'],
       ]);
       // and the writer's own session, asked of the database, holds them (tcp_user_timeout only where the database can hold it: a Windows one reads 0)
       const s = await run.hosted.writerSettings();
       const held = (await c.query("select set_config('tcp_user_timeout', '1000', false) as v")).rows[0]!.v === '1000';
       await c.query('reset tcp_user_timeout');
+      const checkHeld = await holdsConnectionCheck(c);
       assert.deepEqual(
-        [s.tcp_keepalives_idle, s.tcp_keepalives_interval, s.tcp_keepalives_count, s.idle_in_transaction_session_timeout, s.idle_session_timeout, s.tcp_user_timeout],
-        ['10', '5', '3', '10000', '15000', held ? '15000' : '0'],
+        [s.tcp_keepalives_idle, s.tcp_keepalives_interval, s.tcp_keepalives_count, s.idle_in_transaction_session_timeout, s.idle_session_timeout, s.statement_timeout, s.lock_timeout, s.tcp_user_timeout, s.client_connection_check_interval],
+        ['10', '5', '3', '10000', '12000', '5000', '3000', held ? '15000' : '0', checkHeld ? '2000' : '0'],
       );
+      // a database that cannot hold client_connection_check_interval does not end the server (it is optional, never a floor); the deploy log says which limits are held
+      assert.deepEqual(run.exits, []);
+      assert.ok(run.lines.log.includes(`hosted: session limits: tcp_user_timeout ${held ? 'held' : 'NOT held'}, client_connection_check_interval ${checkHeld ? 'held' : 'NOT held'} (a limit the database does not hold is not in force; the other limits are)`), 'the log line says which are held');
     } finally {
       await ends(() => closeAll(run), () => c.end());
     }
+  });
+});
+
+// ---- round 7: a writer statement still running or waiting INSIDE Postgres after our side has given up ----
+// The outside reviewer's P2: the idle timeouts and the TCP limits do not bound a statement that is still running or waiting in the database. The writer
+// session now also sets statement_timeout and lock_timeout (and, where the database can hold it, client_connection_check_interval). Each test holds a writer
+// statement inside the database (a lock another session holds, or pg_sleep), makes the server give up and end, and shows that the DATABASE ends the statement
+// and lets go of the advisory lock, so that a second copy takes the writer lock within the bound the test states. The numbers are smaller than the real ones
+// (the real defaults are asserted by H10, and the sums by D4).
+const R7_POST_MS = 1500;
+const R7_STATEMENT_MS = 3000;
+const R7_LOCK_MS = 2500;
+const R7_IDLE_TX_MS = 2000;
+const R7_IDLE_SESSION_MS = 3000;
+
+/** True where this database can hold client_connection_check_interval (Linux, Postgres 14 or later); a Windows build refuses any value but 0. */
+async function holdsConnectionCheck(c: pg.Client): Promise<boolean> {
+  try {
+    const v = (await c.query("select set_config('client_connection_check_interval', '1000', false) as v")).rows[0]!.v;
+    await c.query('reset client_connection_check_interval');
+    return v !== '0' && v !== '0ms';
+  } catch {
+    return false;
+  }
+}
+
+type HeldKind = 'lock behind a silent network' | 'sleep behind a silent network' | 'lock, socket closed' | 'sleep, socket closed, connection check';
+
+async function heldInside(kind: HeldKind): Promise<void> {
+  await withDatabase(async (db) => {
+    const proxy = await startHangProxy(db.port);
+    const c = await admin(db);
+    const silent = kind.endsWith('behind a silent network');
+    const waitsOnLock = kind.startsWith('lock');
+    let holder: pg.Client | undefined;
+    let first: Running | undefined;
+    let second: Running | undefined;
+    try {
+      const key = await newKey(c, 'bay-h');
+      const session = {
+        ...quick.session,
+        idleSessionMs: R7_IDLE_SESSION_MS,
+        idleInTransactionMs: R7_IDLE_TX_MS,
+        statementMs: kind === 'sleep, socket closed, connection check' ? 60_000 : R7_STATEMENT_MS,
+        lockMs: R7_LOCK_MS,
+        connectionCheckMs: kind === 'sleep, socket closed, connection check' ? 500 : 0,
+      };
+      first = await startHosted(db, {
+        ...quick,
+        databaseUrl: silent ? via(db, proxy) : urlOf(db),
+        postDeadlineMs: R7_POST_MS,
+        pingEveryMs: 600_000,
+        queryDeadlineMs: 20_000,
+        session,
+        // the sleep: inside the post's transaction, on the writer's own session, in the place the commit would be
+        hooks: waitsOnLock
+          ? undefined
+          : {
+              commit: async (w) => {
+                await w.query('select pg_sleep(120)').catch(() => undefined);
+              },
+            },
+      });
+      expectEnd(first);
+      if (waitsOnLock) {
+        // another session holds the table: the writer's insert waits for it inside the database, for as long as the other session holds it
+        holder = new pg.Client({ connectionString: urlOf(db) });
+        await holder.connect();
+        await holder.query('begin');
+        await holder.query('lock table sim_posts in share mode');
+      }
+      const t0 = Date.now();
+      const posting = postShots(first.base, 'bay-h', key, STREAM_A, 1, copies[0]!.records);
+      // premise: the writer's statement is held INSIDE the database (a lock wait, or a running pg_sleep), not on our side
+      const where = waitsOnLock ? "wait_event_type = 'Lock' and query like 'insert into sim_posts%'" : "state = 'active' and query like 'select pg_sleep%'";
+      await until('the writer statement to be held inside the database', async () => (await c.query(`select 1 from pg_stat_activity where ${where} and pid <> pg_backend_pid()`)).rows.length === 1, 1200);
+      if (silent) proxy.hang(); // from here the network carries nothing and no close reaches the database
+      const out = await posting;
+      assert.equal(out.status, 503, 'the caller is told 503 at our own deadline');
+      assert.notEqual(out.status, 200);
+      await until('the process to be told to end', () => first!.exits.length > 0, 5000);
+      await first.hosted.close(); // our side is gone: its socket is destroyed (and, behind a silent network, the database is not told)
+
+      // the DATABASE ends the statement by its own setting and lets go of the lock the writer held: a second copy takes the writer lock within the bound
+      second = await startHosted(db, { ...quick, databaseUrl: urlOf(db), session: { statementMs: 60_000, lockMs: 60_000 } }, false);
+      const bound =
+        kind === 'sleep, socket closed, connection check'
+          ? 500 + 3000 // the check interval and a margin: far under the statement's own 60 s
+          : kind === 'lock, socket closed'
+            ? R7_LOCK_MS + 3500 // the lock wait ends, the answer cannot be sent, the session ends
+            : (waitsOnLock ? R7_LOCK_MS : R7_STATEMENT_MS) + R7_IDLE_TX_MS + 3500; // the statement ends, the session is idle in an aborted transaction, which the database ends
+      await until('a second copy to take the writer lock', () => second!.lines.log.some((l) => /holding the writer lock/.test(l)), bound);
+      const waited = Date.now() - t0;
+      assert.ok(waited < bound, `the second copy held the lock after ${waited} ms (bound ${bound})`);
+      await second.hosted.whenReady();
+      // and the database has nothing of the first copy's write: nothing was committed, and once the other session lets go the next try is taken as new
+      await holder?.query('rollback');
+      assert.equal(await postCount(c), 0, 'nothing of the held write was committed');
+      const again = await postShots(second.base, 'bay-h', key, STREAM_A, 1, copies[0]!.records);
+      assert.equal(again.status, 200);
+      assert.equal(await postCount(c), 1);
+      console.log(`H11 (${kind}): a second copy took the writer lock ${waited} ms after the held statement began (bound ${bound})`);
+    } finally {
+      await ends(async () => void (await holder?.query('rollback').catch(() => undefined)), async () => void (await holder?.end()), () => closeAll(first, second), () => c.end(), () => proxy.close());
+    }
+  });
+}
+
+test('H11. round 7, P2: a writer insert WAITING on a lock inside Postgres, the network silent and our side gone, is ended by the database (lock_timeout); a second copy takes the writer lock within the bound', { timeout: 120_000 }, async () => {
+  await heldInside('lock behind a silent network');
+});
+
+test('H12. round 7, P2: a writer statement RUNNING inside Postgres (pg_sleep in the post transaction), the network silent and our side gone, is ended by the database (statement_timeout); a second copy takes the writer lock within the bound', { timeout: 120_000 }, async () => {
+  await heldInside('sleep behind a silent network');
+});
+
+test('H13. round 7, P2: a writer insert waiting on a lock, its process and socket gone (a plain close), is ended by the database at lock_timeout and a second copy takes the writer lock', { timeout: 120_000 }, async () => {
+  await heldInside('lock, socket closed');
+});
+
+test('H14. round 7, P2: where the database holds client_connection_check_interval (Linux), a running statement of a writer whose socket was closed is ended within the check interval, long before statement_timeout (the release part is skipped where the database cannot hold it)', { timeout: 120_000 }, async (t) => {
+  let held = false;
+  await withDatabase(async (db) => {
+    const c = await admin(db);
+    try {
+      held = await holdsConnectionCheck(c);
+    } finally {
+      await c.end();
+    }
+  });
+  console.log(`H14: this database ${held ? 'HOLDS' : 'does NOT hold (a Windows database refuses any value but 0)'} client_connection_check_interval`);
+  await t.test(
+    'H14 release: the check interval ends the session of a writer whose socket is closed',
+    { skip: held ? false : 'this database does not hold client_connection_check_interval (a Windows build refuses it), so the release was NOT checked here; it needs a Linux database' },
+    async () => {
+      await heldInside('sleep, socket closed, connection check');
+    },
+  );
+  // and where the database cannot hold it, the server runs without it and says so: it is never a floor, and never claimed to act (H10 reads the line)
+  await t.test('H14 server: a database that refuses the setting does not end the server and the line says it is not held', async () => {
+    await withDatabase(async (db) => {
+      const c = await admin(db);
+      let run: Running | undefined;
+      try {
+        run = await startHosted(db, { session: undefined });
+        const line = run.lines.log.find((l) => /session limits:/.test(l));
+        assert.ok(line, 'the server says which limits the database holds');
+        assert.match(line!, /client_connection_check_interval (held|NOT held)/);
+        const heldHere = await holdsConnectionCheck(c);
+        assert.equal(/client_connection_check_interval held/.test(line!), heldHere, 'the line is true of this database');
+        assert.deepEqual(run.exits, [], 'a refused optional setting does not end the server');
+      } finally {
+        await ends(() => closeAll(run), () => c.end());
+      }
+    });
   });
 });
