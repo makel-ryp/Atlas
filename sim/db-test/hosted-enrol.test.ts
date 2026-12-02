@@ -102,6 +102,14 @@ test('E1. add takes only a full fingerprint of the right shape, never a repeat, 
       const afterWithdraw = await keys(db, 'add', 'bay-4', fp);
       note(afterWithdraw);
       assert.equal(afterWithdraw.code, 1);
+      // round 6, sitting D, item 3: the line says what to do next, and still never echoes the fingerprint
+      const line = afterWithdraw.err.join(' ');
+      assert.match(line, /already enrolled/);
+      assert.match(line, /withdrawn key counts too/);
+      assert.match(line, /make a new key on the bay PC with npm run sim:bay-key/);
+      assert.match(line, /compare its full fingerprint/);
+      assert.match(line, /add that one/);
+      assert.ok(!line.toLowerCase().includes(fp.slice(0, 16)), 'it holds nothing of the fingerprint');
 
       // the reserved bay, by every hand route
       const other = bayPc(tempFolder());

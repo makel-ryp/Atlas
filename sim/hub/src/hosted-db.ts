@@ -199,6 +199,10 @@ export async function withdrawKey(c: pg.Client, bay: string, number?: number): P
   return which;
 }
 
+/** A fingerprint is stored once, for good. The line says so, that a withdrawn key counts too, and what to do next. It holds nothing of the fingerprint. */
+const ALREADY_ENROLLED =
+  'that fingerprint is already enrolled (a withdrawn key counts too: a fingerprint is stored once, for good): nothing was changed. To enrol this bay with another key, make a new key on the bay PC with npm run sim:bay-key, compare its full fingerprint, and add that one';
+
 const RESERVED_LINE = `the bay name ${CHECK_BAY} is reserved for the readiness check (npm run check): no key can be made, added or withdrawn for it by hand`;
 
 /**
@@ -211,12 +215,12 @@ export async function addKey(c: pg.Client, bay: string, fingerprint: string, ms:
   if (!FINGERPRINT_RE.test(fingerprint)) throw new KeysError('a fingerprint is exactly 64 hexadecimal characters: the FULL fingerprint that npm run sim:bay-key shows on the bay PC');
   const fp = fingerprint.toLowerCase();
   const dup = await q(c, 'select 1 from sim_keys where fingerprint = $1', [fp], ms, 'looking for the fingerprint');
-  if (dup.rows.length > 0) throw new KeysError('that fingerprint is already enrolled: nothing was changed');
+  if (dup.rows.length > 0) throw new KeysError(ALREADY_ENROLLED);
   try {
     const r = await q(c, 'insert into sim_keys (bay, fingerprint) values ($1, $2) returning id', [bay, fp], ms, 'enrolling the key');
     return { number: Number((r.rows[0] as { id: string }).id), check: checkValueOfFingerprint(fp) };
   } catch (e) {
-    if ((e as { code?: unknown } | null)?.code === '23505') throw new KeysError('that fingerprint is already enrolled: nothing was changed');
+    if ((e as { code?: unknown } | null)?.code === '23505') throw new KeysError(ALREADY_ENROLLED);
     throw e;
   }
 }
