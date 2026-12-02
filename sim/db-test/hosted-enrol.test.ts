@@ -376,4 +376,67 @@ test('E6. a database that is not there is a plain line, and the check never prin
   assert.ok(existsSync(tmpdir()));
 });
 
+// ---- round 7 (the outside reviewer's P3): a pass of the check means a test shot was committed and read back AND no key for the reserved bay is live ----
+test('E8. the check passes only when its test key is CONFIRMED withdrawn (the table is read after the withdrawal): a withdrawal that fails, or that runs and does nothing, is a non-zero exit with one plain line; the next check withdraws the key and passes', { timeout: 300_000 }, async () => {
+  await withDatabase(async (db) => {
+    const c = await admin(db);
+    let first: Running | undefined;
+    let second: Running | undefined;
+    try {
+      first = await startHosted(db);
+      second = await startHosted(db, {}, false); // a copy waiting for the writer lock: the check against it fails with 503
+      const env = { SIM_HUB_DATABASE_URL: urlOf(db) };
+      const noSecrets = async (lines: string[]): Promise<void> => {
+        const fps = ((await c.query("select fingerprint from sim_keys where bay = 'zz-check'")).rows as Array<{ fingerprint: string }>).map((r) => r.fingerprint);
+        for (const l of lines) {
+          assert.ok(!/[0-9a-f]{64}/.test(l) && !/[A-Za-z0-9_-]{43}/.test(l), `a line holds a key or a fingerprint: ${l}`);
+          for (const fp of fps) assert.ok(!l.includes(fp) && !l.includes(fp.slice(0, 8)), 'a line holds a fingerprint');
+        }
+      };
+
+      for (const how of ['fails', 'does-nothing'] as const) {
+        // 1. the shot is committed and read back, but the key cannot be confirmed withdrawn: NOT a pass
+        const out: string[] = [];
+        const err: string[] = [];
+        const code = await runCheck([first.base], env, (l) => out.push(l), (l) => err.push(l), { injectWithdrawal: how });
+        assert.equal(code, 1, `${how}: a check whose key is not confirmed withdrawn exits non-zero`);
+        assert.deepEqual(out, [], `${how}: no pass line`);
+        assert.equal(err.length, 1, `${how}: one plain line: ${err.join(' / ')}`);
+        assert.match(err[0]!, /^check failed \(test key not withdrawn\): the test shot was committed and read back, but the test key may still be live /);
+        assert.ok(err[0]!.includes('reserved test bay zz-check') && err[0]!.includes('npm run check again') && err[0]!.includes('withdraws any leftover test key when it starts'), `${how}: the line names the step`);
+        assert.equal(await liveCheckKeys(c), 1, `${how}: the key IS live, as the line says (it was not claimed withdrawn)`);
+        await noSecrets(err);
+
+        // 2. the named step: the next check withdraws it at its start and passes only when none is live at its end
+        const out2: string[] = [];
+        const err2: string[] = [];
+        assert.equal(await runCheck([first.base], env, (l) => out2.push(l), (l) => err2.push(l)), 0, err2.join('\n'));
+        assert.deepEqual(out2, ['writer ready: a test shot was committed and read back']);
+        assert.deepEqual(err2, []);
+        assert.equal(await liveCheckKeys(c), 0, `${how}: after the next check no key for zz-check is live`);
+      }
+
+      // 3. a check that FAILS for its own reason and whose key cannot be confirmed withdrawn says both, in two lines, and still exits non-zero
+      const out3: string[] = [];
+      const err3: string[] = [];
+      assert.equal(await runCheck([second.base], env, (l) => out3.push(l), (l) => err3.push(l), { injectWithdrawal: 'fails' }), 1);
+      assert.deepEqual(out3, []);
+      assert.equal(err3.length, 2, err3.join(' / '));
+      assert.match(err3[0]!, /^check failed \(503\): /);
+      assert.match(err3[1]!, /^the test key may still be live /);
+      assert.equal(await liveCheckKeys(c), 1);
+      await noSecrets(err3);
+      assert.equal(await runCheck([first.base], env, () => undefined, () => undefined), 0);
+      assert.equal(await liveCheckKeys(c), 0);
+
+      // 4. a pass leaves no live key (the family's other half), also when read from the table and not from the check's own word
+      assert.equal(await runCheck([first.base], env, () => undefined, () => undefined), 0);
+      assert.equal(await liveCheckKeys(c), 0, 'a check that passes leaves no live zz-check key');
+    } finally {
+      await closeAll(first, second);
+      await c.end();
+    }
+  });
+});
+
 void STREAM_C;

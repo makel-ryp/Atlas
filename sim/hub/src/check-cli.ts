@@ -4,7 +4,7 @@
 // It never prints the key or a fingerprint, never touches a real bay's stream, never follows a redirect, and has a deadline on every wait.
 import { randomBytes } from 'node:crypto';
 import pg from 'pg';
-import { CHECK_BAY, destroyConnection, enrolCheckKey, ensureSchema, fingerprintOf, withdrawCheckKeys } from './hosted-db.js';
+import { CHECK_BAY, destroyConnection, enrolCheckKey, ensureSchema, fingerprintOf, liveCheckKeys, withdrawCheckKeys } from './hosted-db.js';
 
 export interface CheckOptions {
   /** Ends the check early (the owner pressed Ctrl+C): the key is still withdrawn. */
@@ -15,7 +15,20 @@ export interface CheckOptions {
   requestMs?: number;
   /** The whole check, until the key is withdrawn. */
   totalMs?: number;
+  /**
+   * For the tests: makes every attempt to withdraw the test key fail, as if the database were gone ('fails'), or makes the withdrawal statement run and do nothing
+   * ('does-nothing'), so a pass cannot rest on the statement not throwing: only reading the table after it shows whether the key is gone.
+   */
+  injectWithdrawal?: 'fails' | 'does-nothing';
 }
+
+/**
+ * What the operator reads when the test key could not be confirmed withdrawn. The step is the next check: it withdraws any live key for the reserved bay at its
+ * start (and says so by passing only when none is live at its end). It names no key and no fingerprint.
+ */
+const KEY_MAY_BE_LIVE =
+  `the test key may still be live (it opens only the reserved test bay ${CHECK_BAY}, nothing else): run npm run check again once the database answers; ` +
+  'it withdraws any leftover test key when it starts, and it passes only when none is live';
 
 const USAGE = 'usage: npm run check -- https://<domain>   (or http://127.0.0.1:<port> for a server on this computer)';
 
@@ -73,6 +86,7 @@ export async function runCheck(argv: readonly string[], env: NodeJS.ProcessEnv, 
   let client: pg.Client | undefined;
   let result: { code: number; line: string; to: 'out' | 'err' } | undefined;
   let enrolled = false;
+  let after: string | undefined; // a second line, printed after the result line
   const whole = new AbortController();
   const timer = setTimeout(() => whole.abort(), totalMs);
   const signals = [whole.signal, ...(options.signal === undefined ? [] : [options.signal])];
@@ -128,14 +142,16 @@ export async function runCheck(argv: readonly string[], env: NodeJS.ProcessEnv, 
     clearTimeout(timer);
     // The key is withdrawn in every ending, on a connection of its own if the first one is not to be trusted.
     if (enrolled || client !== undefined) {
-      let withdrawn = false;
-      for (let attempt = 0; attempt < 2 && !withdrawn; attempt++) {
+      // Withdrawn means CONFIRMED: after the withdrawal, the table is read, and no key for the reserved bay is live. A statement that did not throw proves nothing.
+      let confirmed = false;
+      for (let attempt = 0; attempt < 2 && !confirmed; attempt++) {
         const w = new pg.Client({ connectionString: url, connectionTimeoutMillis: connectMs, query_timeout: queryMs });
         w.on('error', () => undefined);
         try {
           await w.connect();
-          await withdrawCheckKeys(w, queryMs);
-          withdrawn = true;
+          if (options.injectWithdrawal === 'fails') throw new Error('injected');
+          if (options.injectWithdrawal !== 'does-nothing') await withdrawCheckKeys(w, queryMs);
+          confirmed = (await liveCheckKeys(w, queryMs)) === 0;
         } catch {
           // tried again once
         } finally {
@@ -143,7 +159,10 @@ export async function runCheck(argv: readonly string[], env: NodeJS.ProcessEnv, 
           void w.end().catch(() => undefined);
         }
       }
-      if (!withdrawn && enrolled) err('the test key could not be withdrawn just now; the next check withdraws it, and it opens only the reserved test bay');
+      if (!confirmed && enrolled) {
+        if (result?.code === 0) result = { code: 1, line: `check failed (test key not withdrawn): the test shot was committed and read back, but ${KEY_MAY_BE_LIVE}`, to: 'err' };
+        else after = KEY_MAY_BE_LIVE;
+      }
     }
     if (client !== undefined) {
       destroyConnection(client);
@@ -151,5 +170,6 @@ export async function runCheck(argv: readonly string[], env: NodeJS.ProcessEnv, 
     }
   }
   (result?.to === 'out' ? out : err)(result?.line ?? 'check failed');
+  if (after !== undefined) err(after);
   return result?.code ?? 1;
 }
