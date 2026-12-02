@@ -246,3 +246,16 @@ test('K10. sim:scores reads the same file when no key is in the environment, and
   assert.equal(bad.exitCode, 1);
   assert.ok(!/SECRET/.test(bad.stderr + bad.stdout));
 });
+
+test('K11. the reader the bay program and sim:scores use only reads: it imports no writer, no program starter and no sender, and the writer is a separate file only the set-up command uses', () => {
+  const reader = readFileSync(join(HERE, '../../cli/bay-key-read.ts'), 'utf8');
+  const specs = [...reader.matchAll(/^\s*import\b[^'"]*?from\s+'([^']+)'/gm)].map((m) => m[1]);
+  assert.deepEqual(specs, ['node:fs', 'node:path', '../collector/src/outbox.js']);
+  assert.match(reader, /import \{ existsSync, readFileSync, statSync \} from 'node:fs';/);
+  assert.equal(/\b(writeFile|appendFile|mkdir|rename|unlink|createWriteStream|openSync|child_process|node:net|node:http|fetch|\.write\()/.test(reader), false);
+  for (const user of ['../../collector/src/program.ts', '../../cli/scores.ts']) {
+    const src = readFileSync(join(HERE, user), 'utf8');
+    assert.equal(/bay-key-file/.test(src), false, `${user} does not import the writer`);
+  }
+  assert.match(readFileSync(join(HERE, '../../cli/bay-key-run.ts'), 'utf8'), /bay-key-file/);
+});

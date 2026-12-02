@@ -1,29 +1,12 @@
 // The bay's key, kept in one file in the Windows user's own profile. Only the set-up command (bay-key.ts) writes it; the bay program only reads it.
 // The key is made here from 32 random bytes and is never shown, never put in an argument, an environment variable or the data folder.
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { CollectorError } from '../collector/src/outbox.js';
+import { KeyFileError, keyFilePath, type Env } from './bay-key-read.js';
 
-export type Env = Record<string, string | undefined>;
-
-/** The shape of a key this program can send (the same as the bay program's own check). */
-export const KEY_SHAPE = /^[A-Za-z0-9_-]{16,128}$/;
-
-/** A refusal whose text is safe to print: it holds nothing from the file and no key. */
-export class KeyFileError extends CollectorError {}
-
-/**
- * Where the key file is. `SIM_BAY_KEY_FILE` names it (for tests: a test sets it on the child process it starts, never on the PC).
- * Otherwise it is `AtlasSimBay\bay-key` under the user's own local application folder (`LOCALAPPDATA`): inside the Windows user's profile,
- * outside the data folder and outside the repository copy. undefined when neither is known (a program started with a hand-made environment).
- */
-export function keyFilePath(env: Env): string | undefined {
-  if (env.SIM_BAY_KEY_FILE !== undefined && env.SIM_BAY_KEY_FILE !== '') return env.SIM_BAY_KEY_FILE;
-  if (env.LOCALAPPDATA !== undefined && env.LOCALAPPDATA !== '') return join(env.LOCALAPPDATA, 'AtlasSimBay', 'bay-key');
-  return undefined;
-}
+export { KEY_SHAPE, KeyFileError, keyFilePath, readKeyFile, type Env } from './bay-key-read.js';
 
 export function fingerprintOfKey(key: string): string {
   return createHash('sha256').update(key, 'utf8').digest('hex');
@@ -38,25 +21,6 @@ export function checkValueOf(key: string): string {
 export function makeKeyText(): string {
   let key = randomBytes(32).toString('base64url');
   while (!/^[A-Za-z0-9]/.test(key)) key = randomBytes(32).toString('base64url');
-  return key;
-}
-
-/**
- * Reads the key from the file. Returns undefined when the file does not exist. A file that is empty or not a key is a KeyFileError whose
- * text holds nothing of the file.
- */
-export function readKeyFile(path: string): string | undefined {
-  if (!existsSync(path)) return undefined;
-  let text: string;
-  try {
-    if (!statSync(path).isFile()) throw new Error('not a file');
-    text = readFileSync(path, 'utf8');
-  } catch {
-    throw new KeyFileError('the bay key file could not be read: run npm run sim:bay-key again on this PC');
-  }
-  const key = text.trim();
-  if (key === '') throw new KeyFileError('the bay key file is empty: run npm run sim:bay-key again on this PC');
-  if (!KEY_SHAPE.test(key)) throw new KeyFileError('the bay key file is not a key this program can send (16 to 128 characters: letters, digits, - and _): run npm run sim:bay-key again on this PC');
   return key;
 }
 

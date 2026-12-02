@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CollectorError, createCollector, statusLine, type Collector, type CollectorOptions } from './collector.js';
 import { takeFolderLock, type FolderLock } from './folder-lock.js';
-import { keyFilePath, readKeyFile } from '../../cli/bay-key-file.js';
+import { keyFilePath, readKeyFile } from '../../cli/bay-key-read.js';
 
 export interface Io {
   log(line: string): void;

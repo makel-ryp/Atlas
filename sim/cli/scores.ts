@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { checkBay, checkHubUrl, CollectorError } from '../collector/src/collector.js';
-import { keyFilePath, readKeyFile } from './bay-key-file.js';
+import { keyFilePath, readKeyFile } from '../cli/bay-key-read.js';
 import { formatScorecard, issuesLine, type BookIssue, type RoundScore } from '../core/src/index.js';
 
 // `npm run sim:scores`: asks the server for one bay's rounds and prints the scorecard the other tools print.
