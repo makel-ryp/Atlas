@@ -99,8 +99,11 @@ test('D3. the guard bites: a bare lock try, a bare settings call, a bare read-ba
 // Round 7 (the outside reviewer's P2): the bound on "a dead writer's lock is let go and a second copy takes it" is a SUM, case by case, of the database's own
 // settings and the second copy's next try. The sum is computed here from the defaults the server runs with, so a paper cannot keep a number the settings do not give.
 import { DEFAULT_SESSION_LIMITS, sessionSettings } from '../src/hosted-db.js';
+import { createHosted, DEFAULT_LOCK_RETRY_MS } from '../src/hosted.js';
 
-const SECOND_COPY_TRIES_EVERY_MS = 2000;
+// The second copy's next try is READ from the server (its own deadlines(), the interval it really runs with, which comes from DEFAULT_LOCK_RETRY_MS), never
+// written here again: a default changed in the server changes every sum below, and the papers' numbers are pinned to the sums.
+const SECOND_COPY_TRIES_EVERY_MS = createHosted({ databaseUrl: 'postgres://unused' }).deadlines().lockRetryMs;
 const CLAIM_MS = 20_000;
 
 /** The cases of a writer's session outliving its process, and the bound each gives (ms) from the moment the writer was last known to be alive. */
@@ -117,6 +120,8 @@ export function boundsOf(l: typeof DEFAULT_SESSION_LIMITS): Record<string, numbe
 }
 
 test('D4. the bound of every case is the sum of the settings the server runs with, and none is over the 20 seconds the papers claim', () => {
+  assert.equal(SECOND_COPY_TRIES_EVERY_MS, DEFAULT_LOCK_RETRY_MS, 'the server runs with the one exported interval');
+  assert.equal(SECOND_COPY_TRIES_EVERY_MS, 2000, 'the second copy tries every 2 s: the papers say so');
   const b = boundsOf(DEFAULT_SESSION_LIMITS);
   assert.deepEqual(Object.values(b), [14_000, 12_000, 17_000, 17_000, 19_000], 'the numbers the papers give: 14, 12, 17, 17 and 19 seconds');
   assert.equal(Object.keys(b).length, 5);

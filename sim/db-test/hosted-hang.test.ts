@@ -560,7 +560,7 @@ async function heldInside(kind: HeldKind): Promise<void> {
   });
 }
 
-test('H11. round 7, P2: a writer insert WAITING on a lock inside Postgres, the network silent and our side gone, is ended by the database (lock_timeout); a second copy takes the writer lock within the bound', { timeout: 120_000 }, async () => {
+test('H11. round 7, P2: a writer insert WAITING on a lock inside Postgres, the network silent and our side gone, is ended by the database (at the first of lock_timeout and statement_timeout: H15 shows lock_timeout acting alone); a second copy takes the writer lock within the bound', { timeout: 120_000 }, async () => {
   await heldInside('lock behind a silent network');
 });
 
@@ -568,7 +568,7 @@ test('H12. round 7, P2: a writer statement RUNNING inside Postgres (pg_sleep in 
   await heldInside('sleep behind a silent network');
 });
 
-test('H13. round 7, P2: a writer insert waiting on a lock, its process and socket gone (a plain close), is ended by the database at lock_timeout and a second copy takes the writer lock', { timeout: 120_000 }, async () => {
+test('H13. round 7, P2: a writer insert waiting on a lock, its process and socket gone (a plain close), is ended by the database (at the first of lock_timeout and statement_timeout) and a second copy takes the writer lock', { timeout: 120_000 }, async () => {
   await heldInside('lock, socket closed');
 });
 
@@ -607,5 +607,83 @@ test('H14. round 7, P2: where the database holds client_connection_check_interva
         await ends(() => closeAll(run), () => c.end());
       }
     });
+  });
+});
+
+// ---- round 7, sitting B (review 7, findings 2 and 4) ----
+test('H15. lock_timeout acts: a writer insert waiting on a lock another session holds is ended by the database at lock_timeout, with the database\'s own lock-timeout error (55P03), long before statement_timeout would end it', { timeout: 120_000 }, async () => {
+  await withDatabase(async (db) => {
+    const c = await admin(db);
+    let holder: pg.Client | undefined;
+    let first: Running | undefined;
+    try {
+      const key = await newKey(c, 'bay-h');
+      const LOCK_MS = 1000;
+      const STATEMENT_MS = 15_000;
+      // our own deadlines are far above both: only the database can end the wait
+      first = await startHosted(db, { ...quick, postDeadlineMs: 30_000, queryDeadlineMs: 30_000, pingEveryMs: 600_000, session: { ...quick.session, statementMs: STATEMENT_MS, lockMs: LOCK_MS } });
+      expectEnd(first);
+      holder = new pg.Client({ connectionString: urlOf(db) });
+      await holder.connect();
+      await holder.query('begin');
+      await holder.query('lock table sim_posts in share mode');
+      const t0 = Date.now();
+      const out = await postShots(first.base, 'bay-h', key, STREAM_A, 1, copies[0]!.records);
+      const took = Date.now() - t0;
+      assert.equal(out.status, 503, 'the caller is told 503');
+      // the database's own answer: the writer's insert was refused for waiting on the lock (SQLSTATE 55P03 is lock_not_available); statement_timeout would say 57014
+      assert.ok(first.lines.warn.some((l) => /hosted server is ending: a commit failed or its outcome is not known \(55P03\)/.test(l)), `the ending line names the database's lock-timeout error: ${first.lines.warn.join(' / ')}`);
+      assert.ok(took >= LOCK_MS - 100, `the wait lasted the lock limit (${took} ms)`);
+      assert.ok(took < STATEMENT_MS / 3, `and was ended long before statement_timeout (${took} ms against ${STATEMENT_MS} ms)`);
+      // the lock was still held when it ended: it was lock_timeout, not the other session letting go
+      assert.equal(((await holder.query("select count(*)::int as n from pg_locks where locktype = 'relation' and mode = 'ShareLock' and granted")).rows[0] as { n: number }).n >= 1, true);
+      assert.equal(await postCount(c), 0);
+    } finally {
+      await ends(async () => void (await holder?.query('rollback').catch(() => undefined)), async () => void (await holder?.end()), () => closeAll(first), () => c.end());
+    }
+  });
+});
+
+test('H16. a statement held inside Postgres OUTSIDE a transaction (a page of the read-back, waiting on a lock), the network silent and our side gone: statement_timeout ends it, the session is then idle until idle_session_timeout, and a second copy takes the writer lock after both (the longest case: statement 5 s + idle 12 s + the second copy\'s next try 2 s = 19 s with the real values)', { timeout: 120_000 }, async () => {
+  await withDatabase(async (db) => {
+    const proxy = await startHangProxy(db.port);
+    const c = await admin(db);
+    let holder: pg.Client | undefined;
+    let first: Running | undefined;
+    let second: Running | undefined;
+    try {
+      // scaled values with the real defaults asserted elsewhere (H10 for the settings, D4 for the sum): statement 3 s, idle 3 s
+      const STATEMENT_MS = 3000;
+      const IDLE_MS = 3000;
+      holder = new pg.Client({ connectionString: urlOf(db) });
+      await holder.connect();
+      await holder.query('begin');
+      await holder.query('lock table sim_posts in access exclusive mode');
+      // the first copy's read-back page waits behind that lock, outside any transaction; lock_timeout is above the statement's, so it is statement_timeout that acts
+      first = await startHosted(
+        db,
+        { ...quick, databaseUrl: via(db, proxy), queryDeadlineMs: 30_000, pingEveryMs: 600_000, session: { ...quick.session, idleSessionMs: IDLE_MS, idleInTransactionMs: IDLE_TX_MS, statementMs: STATEMENT_MS, lockMs: 60_000, connectionCheckMs: 0 } },
+        false,
+      );
+      expectEnd(first);
+      const held = "select (query_start = xact_start) as alone from pg_stat_activity where wait_event_type = 'Lock' and query like 'select seq, %from sim_posts%' and pid <> pg_backend_pid()";
+      await until('the read-back statement to be held inside the database', async () => (await c.query(held)).rows.length === 1, 10_000);
+      assert.equal(((await c.query(held)).rows[0] as { alone: boolean }).alone, true, 'premise: the held statement is its own transaction (it is outside any BEGIN)');
+      const t0 = Date.now();
+      proxy.hang(); // from here the network carries nothing and no close reaches the database
+      await first.hosted.close(); // our side is gone
+      second = await startHosted(db, { ...quick, databaseUrl: urlOf(db), session: { statementMs: 60_000, lockMs: 60_000 } }, false);
+      const bound = STATEMENT_MS + IDLE_MS + 3500;
+      await until('a second copy to take the writer lock', () => second!.lines.log.some((l) => /holding the writer lock/.test(l)), bound);
+      const waited = Date.now() - t0;
+      assert.ok(waited < bound, `the second copy held the lock after ${waited} ms (bound ${bound})`);
+      // after BOTH the statement's end and the idle tail: not at the statement's end alone, and not at the socket's close (nobody told the database)
+      assert.ok(waited >= STATEMENT_MS + IDLE_MS - 1500, `the lock was let go only after the statement and the idle tail (${waited} ms)`);
+      await holder.query('rollback');
+      await second.hosted.whenReady();
+      console.log(`H16: a second copy took the writer lock ${waited} ms after the held read-back statement began (bound ${bound})`);
+    } finally {
+      await ends(async () => void (await holder?.query('rollback').catch(() => undefined)), async () => void (await holder?.end()), () => closeAll(first, second), () => c.end(), () => proxy.close());
+    }
   });
 });
