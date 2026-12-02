@@ -1,7 +1,7 @@
 // The key command: make, withdraw and list bay keys. It reads SIM_HUB_DATABASE_URL from the environment.
 // It prints a key once, when it is made, and never a fingerprint or the database address.
 import pg from 'pg';
-import { ensureSchema, KeysError, listKeys, makeKey, withdrawKey } from './hosted-db.js';
+import { DeadlineError, destroyConnection, ensureSchema, KeysError, listKeys, makeKey, withdrawKey } from './hosted-db.js';
 
 const USAGE = 'usage: npm run keys -- make <bay> | withdraw <bay> [<number>] | list';
 
@@ -10,8 +10,48 @@ function plain(e: unknown): string {
   return typeof code === 'string' && /^[A-Za-z0-9_]{1,40}$/.test(code) ? code : 'error';
 }
 
-/** Runs the command and returns the exit code. `out` and `err` receive whole lines. */
-export async function runKeys(argv: readonly string[], env: NodeJS.ProcessEnv, out: (line: string) => void, err: (line: string) => void): Promise<number> {
+/** The command's deadlines: connecting, each statement, and the whole command. Defaults 15 s, 10 s and 60 s. */
+export interface KeysDeadlines {
+  connectMs?: number;
+  queryMs?: number;
+  totalMs?: number;
+}
+
+/** Runs the command and returns the exit code. `out` and `err` receive whole lines. No wait on the database is without a deadline. */
+export async function runKeys(argv: readonly string[], env: NodeJS.ProcessEnv, out: (line: string) => void, err: (line: string) => void, deadlines: KeysDeadlines = {}): Promise<number> {
+  const connectMs = deadlines.connectMs ?? 15_000;
+  const queryMs = deadlines.queryMs ?? 10_000;
+  const totalMs = deadlines.totalMs ?? 60_000;
+  let client: pg.Client | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  const stopped = new Promise<'deadline'>((resolve) => {
+    timer = setTimeout(() => resolve('deadline'), totalMs);
+  });
+  const lines: string[] = [];
+  const work = runKeysInner(argv, env, (l) => lines.push(l), err, { connectMs, queryMs }, (c) => (client = c));
+  work.catch(() => undefined);
+  try {
+    const r = await Promise.race([work, stopped]);
+    if (r === 'deadline') {
+      if (client !== undefined) destroyConnection(client);
+      err(`the database did not answer within ${Math.round(totalMs / 1000)} s: the command was stopped`);
+      return 1;
+    }
+    for (const l of lines) out(l);
+    return r;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function runKeysInner(
+  argv: readonly string[],
+  env: NodeJS.ProcessEnv,
+  out: (line: string) => void,
+  err: (line: string) => void,
+  d: { connectMs: number; queryMs: number },
+  seen: (c: pg.Client) => void,
+): Promise<number> {
   const [verb, bay, third] = argv;
   const ok =
     (verb === 'make' && argv.length === 2) ||
@@ -34,16 +74,17 @@ export async function runKeys(argv: readonly string[], env: NodeJS.ProcessEnv, o
     err('SIM_HUB_DATABASE_URL is not set');
     return 1;
   }
-  const c = new pg.Client({ connectionString: url, connectionTimeoutMillis: 15_000 });
+  const c = new pg.Client({ connectionString: url, connectionTimeoutMillis: d.connectMs, query_timeout: d.queryMs });
   c.on('error', () => undefined);
+  seen(c);
   try {
     try {
       await c.connect();
     } catch (e) {
-      err(`could not reach the database (${plain(e)})`);
+      err(e instanceof Error && /timeout/i.test(e.message) ? 'the database did not answer: the connection was not made in time' : `could not reach the database (${plain(e)})`);
       return 1;
     }
-    await ensureSchema(c);
+    await ensureSchema(c, { deadlineMs: d.queryMs, queryMs: d.queryMs });
     if (verb === 'make') {
       const made = await makeKey(c, bay as string);
       out(`key ${made.number} made for bay ${bay}. It is shown once and cannot be shown again: keep it safe.`);
@@ -61,9 +102,11 @@ export async function runKeys(argv: readonly string[], env: NodeJS.ProcessEnv, o
     return 0;
   } catch (e) {
     if (e instanceof KeysError) err(e.message);
+    else if (e instanceof DeadlineError || (e instanceof Error && e.message === 'Query read timeout')) err('the database did not answer in time: the command was stopped');
     else err(`the command failed (${plain(e)})`);
     return 1;
   } finally {
-    await c.end().catch(() => undefined);
+    destroyConnection(c);
+    void c.end().catch(() => undefined);
   }
 }

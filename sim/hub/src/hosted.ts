@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto';
 import pg from 'pg';
 import { RoundBook, UnknownLayoutError, validateRecord, MAX_RECORDS, type IngestCounts, type ShotRecord } from '../../core/src/index.js';
 import { MAX_ACTIVE_POSTS } from './server.js';
-import { BAY_RE, ensureSchema, fingerprintOf, WRITER_LOCK_KEY } from './hosted-db.js';
+import { applySessionLimits, BAY_RE, DEFAULT_SESSION_LIMITS, DeadlineError, destroyConnection, ensureSchema, fingerprintOf, q, sessionSettings, WRITER_LOCK_KEY, type SessionLimits } from './hosted-db.js';
 
 export type HostedState = 'waiting' | 'loading' | 'ready' | 'ending';
 
@@ -63,6 +63,23 @@ export interface HostedOptions {
   bodyTimeoutMs?: number;
   /** How often a server without the writer lock tries again. Default 2000 ms. */
   lockRetryMs?: number;
+  /**
+   * The deadlines: no wait on the database is without one. Defaults and the reasons are in sim/hub/README.md.
+   * A whole post write, from BEGIN to COMMIT. Default 5000 ms (the bay program's shortest post limit is 10 s).
+   */
+  postDeadlineMs?: number;
+  /** Every other statement of the writer: the lock, the schema, each page of the read-back, the session settings. Default 10 000 ms. */
+  queryDeadlineMs?: number;
+  /** How often the idle writer is pinged, and the ping's deadline. Defaults 3000 ms and 2000 ms. */
+  pingEveryMs?: number;
+  pingDeadlineMs?: number;
+  /** A key lookup's deadline and the health look's deadline. Default 3000 ms each. */
+  lookupDeadlineMs?: number;
+  healthDeadlineMs?: number;
+  /** How long the schema lock is tried for. Default 15 000 ms. */
+  schemaDeadlineMs?: number;
+  /** What the writer's own session sets on itself (keepalives and timeouts). */
+  session?: Partial<SessionLimits>;
   /** Where status lines go (counts, states, bay names and codes only). Default console.log. */
   log?: (line: string) => void;
   warn?: (line: string) => void;
@@ -90,6 +107,10 @@ export interface Hosted {
   lanes(): { main: number; small: number };
   /** The fingerprints of the keys the server believes live: only fingerprints, never a key. For the tests. */
   liveFingerprints(): string[];
+  /** How many posts are in flight now. For the tests. */
+  activePosts(): number;
+  /** The settings the writer's own session holds now, read from the database on that session. For the tests. */
+  writerSettings(): Promise<Record<string, string>>;
   /** The numbers this server runs with, for the report and the tests. */
   limits(): { maxBodyBytes: number; maxKeyLookups: number; healthEveryMs: number; headersTimeoutMs: number; requestTimeoutMs: number; keepAliveTimeoutMs: number };
 }
@@ -157,6 +178,14 @@ export function createHosted(options: HostedOptions): Hosted {
   const keepAliveTimeoutMs = options.keepAliveTimeoutMs ?? 5000;
   const bodyTimeoutMs = options.bodyTimeoutMs ?? 30_000;
   const retryMs = options.lockRetryMs ?? 2000;
+  const postMs = options.postDeadlineMs ?? 5000;
+  const queryMs = options.queryDeadlineMs ?? 10_000;
+  const pingMs = options.pingEveryMs ?? 3000;
+  const pingDeadlineMs = options.pingDeadlineMs ?? 2000;
+  const lookupMs = options.lookupDeadlineMs ?? 3000;
+  const healthDeadlineMs = options.healthDeadlineMs ?? 3000;
+  const schemaMs = options.schemaDeadlineMs ?? 15_000;
+  const sessionLimits: SessionLimits = { ...DEFAULT_SESSION_LIMITS, ...options.session };
   const wantedPort = options.port ?? 8080;
   const wantedHost = options.host ?? '0.0.0.0';
 
@@ -182,17 +211,73 @@ export function createHosted(options: HostedOptions): Hosted {
   let dbOk = false;
   let looking = false;
   let healthTimer: NodeJS.Timeout | undefined;
+  let pingTimer: NodeJS.Timeout | undefined;
+  let pinging = false;
+  let writing = false;
   const bays = new Map<string, Bay>();
   const waiters: Array<{ ok: () => void; fail: (e: Error) => void }> = [];
   // everything that changes the state runs one at a time, in the order the bodies finish arriving
   let chain: Promise<unknown> = Promise.resolve();
+
+  /**
+   * One statement on a pool connection, with a deadline for the whole of it (getting a connection, and the statement). A
+   * connection that is past its deadline, or whose statement failed, is destroyed and removed from the pool: it is never
+   * handed out again, so a connection that stopped answering cannot be met a second time.
+   */
+  async function poolQuery(text: string, values: unknown[], ms: number, what: string): Promise<pg.QueryResult> {
+    const p = pool as pg.Pool;
+    let timer: NodeJS.Timeout | undefined;
+    let timedOut = false;
+    let held: pg.PoolClient | undefined;
+    let released = false;
+    const burn = (c: pg.PoolClient): void => {
+      if (released) return;
+      released = true;
+      destroyConnection(c);
+      try {
+        c.release(true);
+      } catch {
+        // already removed
+      }
+    };
+    const work = (async () => {
+      const c = await p.connect();
+      held = c;
+      if (timedOut) {
+        burn(c);
+        throw new DeadlineError(`${what} did not answer in time`);
+      }
+      try {
+        const r = await q(c, text, values, ms, what);
+        released = true;
+        c.release();
+        return r;
+      } catch (e) {
+        burn(c);
+        throw e;
+      }
+    })();
+    work.catch(() => undefined);
+    const guard = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        if (held !== undefined) burn(held);
+        reject(new DeadlineError(`${what} did not answer within ${Math.round(ms / 100) / 10} s`));
+      }, ms + 200);
+    });
+    try {
+      return await Promise.race([work, guard]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   async function lookAtDatabase(): Promise<void> {
     if (looking || closing || pool === undefined) return;
     looking = true;
     try {
       if (options.hooks?.health) await options.hooks.health();
-      else await pool.query('select 1');
+      else await poolQuery('select 1', [], healthDeadlineMs, 'the health look');
       dbOk = true;
     } catch {
       dbOk = false;
@@ -207,7 +292,7 @@ export function createHosted(options: HostedOptions): Hosted {
     reading = true;
     foundSinceLook = new Set();
     try {
-      const r = await pool.query('select fingerprint from sim_keys where withdrawn is null');
+      const r = await poolQuery('select fingerprint from sim_keys where withdrawn is null', [], lookupMs, 'reading the live keys');
       const next = new Set((r.rows as Array<{ fingerprint: string }>).map((x) => x.fingerprint));
       for (const f of foundSinceLook) next.add(f);
       live = next;
@@ -229,7 +314,17 @@ export function createHosted(options: HostedOptions): Hosted {
     if (state === 'ending') return;
     setState('ending');
     warn(`hosted server is ending: ${why}${code === undefined ? '' : ` (${plainCode(code)})`}`);
+    // The writer is retired: its outcome may be unknown, so it is never used again, and its socket is ended at once rather
+    // than waited for. (The process ends next; the database lets go of the session and its lock by its own settings.)
+    if (writer !== undefined) retire(writer);
     if (!closing) exitTimer = setTimeout(() => exit(1), 100);
+  }
+
+  function retire(w: pg.Client): void {
+    w.removeAllListeners('error');
+    w.on('error', () => undefined);
+    destroyConnection(w);
+    void w.end().catch(() => undefined);
   }
 
   function send(res: ServerResponse, status: number, body: unknown, extra: Record<string, string> = {}): void {
@@ -352,7 +447,7 @@ export function createHosted(options: HostedOptions): Hosted {
     let after = '0';
     let posts = 0;
     for (;;) {
-      const r = await w.query('select seq, bay, stream, records from sim_posts where seq > $1::bigint order by seq limit $2', [after, PAGE]);
+      const r = await q(w, 'select seq, bay, stream, records from sim_posts where seq > $1::bigint order by seq limit $2', [after, PAGE], queryMs, 'reading the posts back');
       if (r.rows.length === 0) break;
       for (const row of r.rows as Array<{ seq: string; bay: string; stream: string; records: string }>) {
         const b = bayOf(row.bay);
@@ -362,7 +457,7 @@ export function createHosted(options: HostedOptions): Hosted {
         posts++;
       }
     }
-    const st = await w.query('select bay, stream, last_post, last_hash, last_counts from sim_bays');
+    const st = await q(w, 'select bay, stream, last_post, last_hash, last_counts from sim_bays', undefined, queryMs, 'reading the bays back');
     for (const row of st.rows as Array<{ bay: string; stream: string; last_post: number; last_hash: string; last_counts: IngestCounts }>) {
       const b = bayOf(row.bay);
       b.stream = row.stream;
@@ -380,9 +475,7 @@ export function createHosted(options: HostedOptions): Hosted {
     writer = undefined;
     holding = false;
     if (w !== undefined) {
-      w.removeAllListeners('error');
-      w.on('error', () => undefined);
-      void w.end().catch(() => undefined);
+      retire(w);
     }
   }
 
@@ -406,10 +499,11 @@ export function createHosted(options: HostedOptions): Hosted {
         });
         await w.connect();
         writer = w;
-        await ensureSchema(w);
+        await applySessionLimits(w, sessionLimits, queryMs);
+        await ensureSchema(w, { deadlineMs: schemaMs, queryMs });
         log('hosted: connected to the database, waiting for the writer lock');
       }
-      const got = (await writer.query('select pg_try_advisory_lock($1::bigint) as got', [WRITER_LOCK_KEY])).rows[0] as { got: boolean };
+      const got = (await q(writer, 'select pg_try_advisory_lock($1::bigint) as got', [WRITER_LOCK_KEY], queryMs, 'taking the writer lock')).rows[0] as { got: boolean };
       if (!got.got) {
         schedule();
         return;
@@ -431,15 +525,47 @@ export function createHosted(options: HostedOptions): Hosted {
   /** Writes one post and its bay's state in one transaction. Throws if the commit did not happen or is not known to have. */
   async function writePost(bay: string, stream: string, post: number, records: unknown, hash: string, counts: IngestCounts): Promise<void> {
     const w = writer as pg.Client;
-    await w.query('BEGIN');
-    await w.query('insert into sim_posts (bay, stream, post, records) values ($1, $2, $3, $4)', [bay, stream, post, JSON.stringify(records)]);
-    await w.query(
-      `insert into sim_bays (bay, stream, last_post, last_hash, last_counts) values ($1, $2, $3, $4, $5)
+    // One deadline for the whole write, from BEGIN to COMMIT, and pg's own per-statement deadline inside it.
+    const t0 = Date.now();
+    const left = (): number => Math.max(50, postMs - (Date.now() - t0));
+    const body = (async () => {
+      await q(w, 'BEGIN', undefined, left(), 'the post write');
+      await q(w, 'insert into sim_posts (bay, stream, post, records) values ($1, $2, $3, $4)', [bay, stream, post, JSON.stringify(records)], left(), 'the post write');
+      await q(
+        w,
+        `insert into sim_bays (bay, stream, last_post, last_hash, last_counts) values ($1, $2, $3, $4, $5)
        on conflict (bay) do update set stream = excluded.stream, last_post = excluded.last_post, last_hash = excluded.last_hash, last_counts = excluded.last_counts`,
-      [bay, stream, post, hash, JSON.stringify(counts)],
-    );
-    if (options.hooks?.commit) await options.hooks.commit(w);
-    else await w.query('COMMIT');
+        [bay, stream, post, hash, JSON.stringify(counts)],
+        left(),
+        'the post write',
+      );
+      if (options.hooks?.commit) await options.hooks.commit(w);
+      else await q(w, 'COMMIT', undefined, left(), 'the commit');
+    })();
+    body.catch(() => undefined);
+    let timer: NodeJS.Timeout | undefined;
+    const guard = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new DeadlineError(`the post write did not finish within ${Math.round(postMs / 100) / 10} s`)), postMs);
+    });
+    try {
+      await Promise.race([body, guard]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** The idle writer is asked a question every few seconds, with a deadline; one that is not answered ends the server like a failed commit. */
+  async function ping(): Promise<void> {
+    const w = writer;
+    if (w === undefined || !holding || state !== 'ready' || pinging || writing || closing) return;
+    pinging = true;
+    try {
+      await q(w, 'select 1', undefined, pingDeadlineMs, 'the writer ping');
+    } catch (e) {
+      fatal('the writer connection did not answer a ping', e);
+    } finally {
+      pinging = false;
+    }
   }
 
   type Out = { status: number; body: unknown; extra?: Record<string, string>; exitAfter?: boolean };
@@ -480,11 +606,14 @@ export function createHosted(options: HostedOptions): Hosted {
       throw e;
     }
     try {
+      writing = true;
       await writePost(bayName, stream, post, records, hash, counts);
     } catch (e) {
       // The book holds a post the database may not. Nothing more is answered from it: the process ends and reads the truth back.
       fatal('a commit failed or its outcome is not known', e);
       return { ...unavailable(), exitAfter: true };
+    } finally {
+      writing = false;
     }
     bay.stream = stream;
     bay.last = post;
@@ -511,7 +640,7 @@ export function createHosted(options: HostedOptions): Hosted {
     else unknownLookups++;
     try {
       if (options.hooks?.keyLookup) await options.hooks.keyLookup(main ? 'main' : 'small');
-      const r = await (pool as pg.Pool).query('select bay from sim_keys where fingerprint = $1 and withdrawn is null limit 1', [fp]);
+      const r = await poolQuery('select bay from sim_keys where fingerprint = $1 and withdrawn is null limit 1', [fp], lookupMs, 'the key lookup');
       if (r.rows.length === 0) {
         live.delete(fp);
         foundSinceLook.delete(fp);
@@ -708,6 +837,8 @@ export function createHosted(options: HostedOptions): Hosted {
       liveTimer.unref();
       healthTimer = setInterval(() => void lookAtDatabase(), healthMs);
       healthTimer.unref();
+      pingTimer = setInterval(() => void ping(), pingMs);
+      pingTimer.unref();
       void attempt();
       return bound;
     },
@@ -716,6 +847,7 @@ export function createHosted(options: HostedOptions): Hosted {
       if (retryTimer) clearTimeout(retryTimer);
       if (healthTimer) clearInterval(healthTimer);
       if (liveTimer) clearInterval(liveTimer);
+      if (pingTimer) clearInterval(pingTimer);
       if (exitTimer) clearTimeout(exitTimer);
       const s = server;
       server = undefined;
@@ -734,9 +866,13 @@ export function createHosted(options: HostedOptions): Hosted {
       if (w) {
         w.removeAllListeners('error');
         w.on('error', () => undefined);
-        await w.end().catch(() => undefined);
+        // a clean end frees the lock at once; a connection that does not answer is destroyed after a second
+        const cut = setTimeout(() => destroyConnection(w), 1000);
+        await Promise.race([w.end().catch(() => undefined), new Promise((r) => setTimeout(r, 2000))]);
+        clearTimeout(cut);
+        destroyConnection(w);
       }
-      await pool?.end().catch(() => undefined);
+      await Promise.race([pool?.end().catch(() => undefined), new Promise((r) => setTimeout(r, 2000))]);
       pool = undefined;
       setState('ending');
     },
@@ -745,6 +881,14 @@ export function createHosted(options: HostedOptions): Hosted {
     liveFingerprints: () => [...live],
     limits: () => ({ maxBodyBytes: limit, maxKeyLookups: maxLookups, healthEveryMs: healthMs, headersTimeoutMs, requestTimeoutMs, keepAliveTimeoutMs }),
     state: () => state,
+    activePosts: () => activePosts,
+    async writerSettings() {
+      const w = writer;
+      if (w === undefined) throw new Error('no writer connection');
+      const names = sessionSettings(sessionLimits).map(([n]) => n);
+      const r = await q(w, 'select name, setting from pg_settings where name = any($1::text[])', [names], queryMs, 'reading the session settings');
+      return Object.fromEntries((r.rows as Array<{ name: string; setting: string }>).map((x) => [x.name, x.setting]));
+    },
     whenReady() {
       if (state === 'ready') return Promise.resolve();
       if (state === 'ending') return Promise.reject(new Error('the server ended before it was ready'));

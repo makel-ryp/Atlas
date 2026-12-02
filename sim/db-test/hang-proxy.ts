@@ -1,0 +1,116 @@
+// A TCP proxy on loopback, between a program and the embedded Postgres, that can be told to stop forwarding in both
+// directions while keeping both sockets open: what a network that silently stops carrying packets looks like. Test-only.
+//
+// When it is "hung" nothing passes either way, and a socket that one side closes is NOT closed on the other side (a lost FIN):
+// the database's own session stays where it is until the database lets it go by its own settings. `holdOn` hangs it at one chosen
+// moment: when a chunk sent to the database contains a given text, either before that chunk is forwarded or just after it.
+import net from 'node:net';
+
+export interface ProxyConn {
+  id: number;
+  /** The program's side was closed by the program (a socket the program destroyed). */
+  clientClosed: boolean;
+  upstreamClosed: boolean;
+}
+
+export interface HangProxy {
+  readonly port: number;
+  /** Stops forwarding, both ways, for every connection, old and new. Sockets stay open. */
+  hang(): void;
+  /** Forwards again (what was dropped while hung stays dropped). */
+  heal(): void;
+  isHung(): boolean;
+  /** Hangs once, the next time a chunk sent to the database contains this text. */
+  holdOn(text: string, when: 'before' | 'after'): void;
+  /** Resolves when a holdOn has fired. */
+  fired(): boolean;
+  conns(): ProxyConn[];
+  /** Ends every socket and the listener. Safe to call twice. */
+  close(): Promise<void>;
+}
+
+export async function startHangProxy(targetPort: number): Promise<HangProxy> {
+  let hung = false;
+  let hold: { text: Buffer; when: 'before' | 'after' } | undefined;
+  let didFire = false;
+  let nextId = 1;
+  const conns: ProxyConn[] = [];
+  const sockets = new Set<net.Socket>();
+
+  const server = net.createServer((client) => {
+    const rec: ProxyConn = { id: nextId++, clientClosed: false, upstreamClosed: false };
+    conns.push(rec);
+    const upstream = net.connect({ host: '127.0.0.1', port: targetPort });
+    sockets.add(client);
+    sockets.add(upstream);
+    client.on('error', () => undefined);
+    upstream.on('error', () => undefined);
+
+    client.on('data', (d: Buffer) => {
+      if (hung) return;
+      if (hold !== undefined && d.includes(hold.text)) {
+        const h = hold;
+        hold = undefined;
+        didFire = true;
+        if (h.when === 'before') {
+          hung = true;
+          return;
+        }
+        upstream.write(d);
+        hung = true;
+        return;
+      }
+      upstream.write(d);
+    });
+    upstream.on('data', (d: Buffer) => {
+      if (hung) return;
+      client.write(d);
+    });
+    client.on('close', () => {
+      rec.clientClosed = true;
+      sockets.delete(client);
+      // a lost FIN: while hung, the database's side is not told
+      if (!hung) upstream.destroy();
+    });
+    upstream.on('close', () => {
+      rec.upstreamClosed = true;
+      sockets.delete(upstream);
+      if (!hung) client.destroy();
+    });
+  });
+  server.on('error', () => undefined);
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+  const port = (server.address() as net.AddressInfo).port;
+
+  let closed = false;
+  return {
+    port,
+    hang: () => {
+      hung = true;
+    },
+    heal: () => {
+      hung = false;
+    },
+    isHung: () => hung,
+    holdOn: (text, when) => {
+      hold = { text: Buffer.from(text, 'latin1'), when };
+      didFire = false;
+    },
+    fired: () => didFire,
+    conns: () => conns,
+    async close() {
+      if (closed) return;
+      closed = true;
+      hung = false;
+      for (const s of sockets) s.destroy();
+      sockets.clear();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}

@@ -44,13 +44,100 @@ create table if not exists sim_posts (
 );
 `;
 
-/** Makes the tables when they are missing. Safe to run from several programs at once. */
-export async function ensureSchema(c: pg.Client): Promise<void> {
-  await c.query('select pg_advisory_lock($1::bigint)', [SCHEMA_LOCK_KEY]);
+/** A wait on the database that went past its deadline. Its text is safe to print: it carries no key, fingerprint or address. */
+export class DeadlineError extends Error {
+  readonly code = 'DEADLINE';
+}
+
+/** Ends a connection's socket at once, without waiting for the database to answer: for a connection that must never be used again. */
+export function destroyConnection(c: pg.Client | pg.PoolClient): void {
   try {
-    await c.query(SCHEMA);
+    (c as unknown as { connection?: { stream?: { destroy(): void } } }).connection?.stream?.destroy();
+  } catch {
+    // already gone
+  }
+}
+
+/**
+ * One statement with a deadline. The deadline is pg's own per-query deadline (query_timeout) and, as a second line, a timer
+ * of this module, so that a statement the database never answers cannot hold the caller. After a DeadlineError the connection
+ * must not be used again: the caller ends it (destroyConnection).
+ */
+export function q(c: pg.Client | pg.PoolClient, text: string, values: unknown[] | undefined, ms: number, what = 'a database statement'): Promise<pg.QueryResult> {
+  let timer: NodeJS.Timeout | undefined;
+  const guard = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new DeadlineError(`${what} did not answer within ${Math.round(ms / 100) / 10} s`)), ms + 100);
+  });
+  const run = c.query({ text, values, query_timeout: ms } as pg.QueryConfig);
+  run.catch(() => undefined);
+  return Promise.race([run, guard]).catch((e: unknown) => {
+    if (e instanceof Error && e.message === 'Query read timeout') throw new DeadlineError(`${what} did not answer within ${Math.round(ms / 100) / 10} s`);
+    throw e;
+  }).finally(() => clearTimeout(timer));
+}
+
+export interface SchemaOptions {
+  /** How long to keep trying for the schema lock. Default 15 s. */
+  deadlineMs?: number;
+  /** The deadline of each statement. Default 10 s. */
+  queryMs?: number;
+}
+
+/**
+ * Makes the tables when they are missing. Safe to run from several programs at once. The schema lock is tried, not waited for:
+ * it is asked for again every 50 ms until the deadline, and then this gives up with a DeadlineError, so a program that holds it and
+ * never lets go cannot hold this one for ever. Every statement has its own deadline.
+ */
+export async function ensureSchema(c: pg.Client, o: SchemaOptions = {}): Promise<void> {
+  const total = o.deadlineMs ?? 15_000;
+  const queryMs = o.queryMs ?? 10_000;
+  const t0 = Date.now();
+  for (;;) {
+    const got = (await q(c, 'select pg_try_advisory_lock($1::bigint) as got', [SCHEMA_LOCK_KEY], queryMs, 'taking the schema lock')).rows[0] as { got: boolean };
+    if (got.got) break;
+    if (Date.now() - t0 >= total) throw new DeadlineError(`the schema lock was not free within ${Math.round(total / 100) / 10} s`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  try {
+    await q(c, SCHEMA, undefined, queryMs, 'making the tables');
   } finally {
-    await c.query('select pg_advisory_unlock($1::bigint)', [SCHEMA_LOCK_KEY]);
+    await q(c, 'select pg_advisory_unlock($1::bigint)', [SCHEMA_LOCK_KEY], queryMs, 'letting go of the schema lock').catch(() => undefined);
+  }
+}
+
+export interface SessionLimits {
+  /** A session idle this long is ended by the database, and its advisory lock goes with it. Default 15 000 ms. */
+  idleSessionMs: number;
+  /** A session idle inside a transaction this long is ended. Default 10 000 ms. */
+  idleInTransactionMs: number;
+  /** The database's own TCP keepalives for this session: idle seconds before the first probe, seconds between probes, probes lost before the connection is dropped. */
+  keepaliveIdleS: number;
+  keepaliveIntervalS: number;
+  keepaliveCount: number;
+}
+
+export const DEFAULT_SESSION_LIMITS: SessionLimits = { idleSessionMs: 15_000, idleInTransactionMs: 10_000, keepaliveIdleS: 10, keepaliveIntervalS: 5, keepaliveCount: 3 };
+
+/** The settings a session of the writer sets on itself, name and value, in the order they are set. */
+export function sessionSettings(l: SessionLimits): Array<[string, string]> {
+  return [
+    ['tcp_keepalives_idle', String(l.keepaliveIdleS)],
+    ['tcp_keepalives_interval', String(l.keepaliveIntervalS)],
+    ['tcp_keepalives_count', String(l.keepaliveCount)],
+    ['idle_in_transaction_session_timeout', String(l.idleInTransactionMs)],
+    ['idle_session_timeout', String(l.idleSessionMs)],
+  ];
+}
+
+/** Sets them on this session (each is allowed per session). A setting the database refuses is a plain error naming it. */
+export async function applySessionLimits(c: pg.Client, l: SessionLimits, queryMs: number): Promise<void> {
+  for (const [name, value] of sessionSettings(l)) {
+    try {
+      await q(c, 'select set_config($1, $2, false)', [name, value], queryMs, `setting ${name}`);
+    } catch (e) {
+      if (e instanceof DeadlineError) throw e;
+      throw new KeysError(`the database refused the session setting ${name}`);
+    }
   }
 }
 
