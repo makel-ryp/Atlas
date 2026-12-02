@@ -43,6 +43,19 @@ New service, from the GitHub repo, on the branch **`forge-port`** (after the car
   by itself. A deploy is then started by hand: on the service, **Deploy Latest Commit**.
 - **Restart policy: Always.** The server ends itself (exit code 1) when a write to its database fails or
   its outcome is not known, and relies on Railway to start it again, which then reads the truth back.
+  This is also what brings the server back from a database that stops answering without disconnecting:
+  every wait on the database has a deadline (a post's write 5 s, the idle writer's ping 2 s, a key lookup 3 s;
+  the full list is in the hub README), and a writer past its deadline ends the process, so without the restart
+  nothing would start it again. **The time within which a dead writer's database lock is let go is 20
+  seconds**: the server sets `tcp_keepalives_idle` 10, `tcp_keepalives_interval` 5, `tcp_keepalives_count` 3,
+  `idle_in_transaction_session_timeout` 10 s and `idle_session_timeout` 15 s on its own session (needs Postgres 14
+  or later), so a new copy waits for at most that long, answering `503 busy`, and then takes over.
+  **A slow but healthy database is a named limit:** a commit that takes more than 5 seconds ends the server and
+  the bay program sends the post again. Repeated slow commits look like a service that restarts in a loop:
+  the deploy log shows `hosted server is ending: a commit failed or its outcome is not known (DEADLINE)`, then the
+  start lines of step 5 again, each start reading every post back. If you see that loop, look at the database
+  service's load, memory and disk in Railway first; the bay programs keep their posts and send them again once the
+  server stays up.
   With **On Failure** and a cap on retries, a database outage longer than those retries leaves the service
   stopped until someone presses **Deploy Latest Commit**. If your plan does not offer Always, choose On
   Failure with the highest number of retries it allows, and after any database outage check that the

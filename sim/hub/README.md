@@ -60,6 +60,47 @@ With neither set, the hub above starts as it always did.
   (the bay program keeps its post and tries again). **Nothing limits the number of connections, or the requests of
   one address, but the platform** (behind its proxy every caller has the proxy's address). The server's own
   timeouts are 10 s for headers, 60 s for a whole request and 5 s for an idle connection.
+- **No wait on the database is without a deadline** (the hosted server and the key command). A stalled database,
+  one that stays connected but stops answering, must not strand the bays. Every number below is an option of
+  `createHosted` with this default; the tests use small ones.
+  - **A whole post write has one deadline, 5 seconds, from `BEGIN` to `COMMIT`**, with pg's own per-statement deadline
+    inside it. Why 5 s: the bay program's shortest post limit is 10 s (the [collector README](../collector/README.md)), so
+    the bay gets an answer before its own limit, and a healthy database commits one post (a few inserts) in a few
+    milliseconds, so 5 s is more than a thousand times a healthy commit. **On a slow but healthy database** a commit that
+    takes longer than 5 s is treated as a stalled one (see "Limits: a commit over the deadline" below).
+  - **A deadline for anything on the writer connection means the outcome is unknown.** The server answers `503
+    unavailable`, retires that connection (it is never used again; its socket is ended at once, not waited for), and
+    asks the process to end (exit code 1): the same path as a failed commit. The platform starts it again and it reads
+    back what was committed. A post that was committed is answered from what was committed when the bay program sends
+    the same number with the same body again (`200`, the first answer's counts); one that was not is taken as new.
+  - **While idle, the writer is pinged every 3 seconds** (`select 1`, 2 seconds to answer, only when no post is in
+    flight). A ping past its deadline ends the server the same way. So a hang with no post in flight is caught within
+    5 seconds.
+  - **A key lookup, the read of the live keys and the health look have a deadline of 3 seconds each.** A lookup past it
+    is answered `503` and the pool connection it used is destroyed and removed from the pool, never handed out again; a
+    health look past it makes `/healthz` answer `503` (within 3 s + 3 s: a look, then its deadline).
+  - **The other writer statements** (the writer lock, the tables, each page of the read-back at start, the session
+    settings) have 10 seconds each. **The schema lock is a try-loop**: it is asked for every 50 ms for up to 15 seconds,
+    then the start gives up with a plain line and tries again; it is never waited for without end.
+  - **The database's own limits on the writer's session**, set by the writer on its own session when it connects:
+    `tcp_keepalives_idle` 10 s, `tcp_keepalives_interval` 5 s, `tcp_keepalives_count` 3 (a dead peer is dropped after
+    10 + 3 x 5 = 25 s), `idle_in_transaction_session_timeout` 10 s and `idle_session_timeout` 15 s. The last one is
+    not in the reviewer's list: the keepalives cannot act while the other end still answers them (a proxy that keeps the
+    socket open), but a writer that no longer pings is idle, and the database ends an idle session of 15 s. **So a
+    dead writer's session, and the advisory lock with it, is let go within 15 seconds** (10 seconds when it died inside
+    a transaction), and a second copy takes the lock at its next try (every 2 s): **within 20 seconds**. If Postgres is
+    older than version 14 it has no `idle_session_timeout`; the writer then does not connect (the deploy log
+    repeats `hosted: database not ready (error), trying again`), so use Postgres 14 or later.
+  - **The key command** (`npm run keys`) has 15 s to connect, 10 s for each statement and 60 s in all; past one it
+    prints one line (`the database did not answer ...`) and exits 1. It never prints the address.
+  - **Limits: a commit over the deadline.** On a database that is slow but healthy, a commit that takes longer than
+    5 seconds ends the server and the bay program sends the post again, so repeated slow commits look, to the operator,
+    like a service that restarts in a loop: the deploy log shows `hosted server is ending: a commit failed or its outcome
+    is not known (DEADLINE)` (or `the writer connection did not answer a ping (DEADLINE)`), then the start lines again
+    and `hosted: ready, <n> posts read back for <m> bays`, with each start reading every post back, so each start takes longer as
+    the posts grow. What the operator does: check the database service's load and size in Railway, give it more
+    resources or fewer concurrent writers, and if it is the read-back that is slow, that is the sign that "every
+    post is kept for ever" has reached its limit. The deadline is `postDeadlineMs` in `createHosted`.
 - **Port.** It listens on `PORT` (default 8080) on all IPv4 interfaces (`0.0.0.0`). It does not listen on
   IPv6. If a platform's private network reaches services over IPv6 only, that needs a change here.
 - **Console.** Methods, fixed address words, status codes, bay names and counts. Never a key, a

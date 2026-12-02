@@ -209,6 +209,28 @@ That bay's rounds: `200 { "rounds": [...], "rangeShots": n, "issues": [...] }`, 
 A key reads its own bay's scores and nothing else; two bays that both have a round 19 have two different
 rounds 19. There is no way yet to read all bays at once.
 
+## Deadlines, and what a caller sees
+
+No wait on the database is without a deadline. What a sender sees:
+
+| What stalls | Deadline | The caller sees |
+| --- | --- | --- |
+| a post's whole write, `BEGIN` to `COMMIT` | 5 s | `503 { "error": "unavailable" }`, never `200`; the server then ends and is started again |
+| the idle writer's ping (every 3 s) | 2 s | nothing yet; the next post, or the one in flight, gets `503 unavailable` while the server ends |
+| a key lookup | 3 s | `503 { "error": "busy" }` with `Retry-After: 1` |
+| the health look (every 3 s) | 3 s | `/healthz` answers `503 { "error": "database_unreachable" }` |
+
+A sender that gets `503` sends the same post again with the same number and body. After the restart the server answers
+it from what was committed: `200` with the first answer's counts when the commit had happened, or as a new post when it
+had not. A post is never answered `200` before its commit is known.
+
+**When a dead writer's lock is let go.** The writer sets, on its own database session: `tcp_keepalives_idle` 10,
+`tcp_keepalives_interval` 5, `tcp_keepalives_count` 3, `idle_in_transaction_session_timeout` 10000 (ms) and
+`idle_session_timeout` 15000 (ms). Postgres ends a dead writer's session, and with it the advisory lock, within **15
+seconds** (10 seconds if the writer died inside a transaction; 25 seconds by keepalives alone, for a peer that no longer
+answers at all), and a second copy takes the lock at its next try, every 2 seconds: **within 20 seconds** of the writer
+last answering.
+
 ## One writer, and what the status codes mean for a sender
 
 - One server at a time holds the database's writer lock, on the one connection all writes go through, for as
