@@ -31,19 +31,19 @@ Read from the environment:
 - `SIM_HUB_URL`: where the server is. Default `http://127.0.0.1:5077`, the hub on this PC. For the
   hosted server it is `https://<its address>` (no path, no user name). See "Where it sends" below.
 - `SIM_BAY`: this bay's name, 1 to 32 lower-case letters, digits and hyphens. Needed with a key.
-  **Setting it without `SIM_BAY_KEY` is refused at start**, so a bay name is never silently ignored
+  **Setting it with no key file on this PC is refused at start**, so a bay name is never silently ignored
   and the shots sent to a hub on this PC by mistake.
-- `SIM_BAY_KEY`: this bay's key, made once by the key command on the server (shown once). Letters,
-  digits, `-` and `_`, 16 to 128 of them. With a key the program posts to `/v1/bays/<bay>/shots` and
-  sends the key as `Authorization: Bearer`; without one it posts to `/v0/shots` as it always did.
-  The key is never printed, never written to the data folder and never part of an error. A key that is
-  not 16 to 128 of those characters is refused at start with
+- **The bay's key is not a setting. It is read from one file**, `AtlasSimBay\bay-key` under the signed-in Windows
+  user's `%LOCALAPPDATA%` folder (inside that user's own profile, outside the data folder and the repository copy),
+  made by `npm run sim:bay-key` on the bay PC ([RAILWAY.md](../hub/RAILWAY.md), step 7), which makes the 32 random bytes itself, never shows
+  them and prints only the full fingerprint and its first 8 characters. With a bay (or an `https` address) the program reads the file at start and
+  posts to `/v1/bays/<bay>/shots`, sending the key as `Authorization: Bearer`; without either it posts to `/v0/shots` as it always did.
+  **`SIM_BAY_KEY` in the environment is refused at start** (one plain line; it is read by tests through an option of the program, never from the environment), and so is a missing, empty or misshapen file (a line that holds nothing of the file).
+  The program never writes the key anywhere: the one file is written only by the set-up command, never by this program, and the key is never in the data folder, a log,
+  the screen, `sent.json` or an error. A key that is not 16 to 128 of letters, digits, `-` and `_` is not one this program can send; `sim:scores` still checks one it is handed with
   `SIM_BAY_KEY is not a key this program can send: a key is 16 to 128 characters, letters, digits, - and _ only.`
-  On Windows the way to keep the three settings across a restart is `setx`, typed once in a Command
-  Prompt ([RAILWAY.md](../hub/RAILWAY.md), step 8): it stores them for that Windows user, so the key sits
-  in that user's own settings, where any program that user runs can read it. Keep it out of every file of
-  the repository, every script, chat and ticket; a key that may have been seen is withdrawn and a new
-  one made.
+  On Windows `setx` is how the other settings are kept across a restart ([RAILWAY.md](../hub/RAILWAY.md), step 8); the key is not one of them. The file can be read by that user, the administrators and SYSTEM, and by any
+  program that user runs: keep the PC's Windows user to those who may send for this bay. A key that may have been seen is withdrawn by the owner and a new one made on the bay PC.
 - `SIM_COLLECTOR_DATA`: its own folder for the copy, the outbox, the record of what was sent, the
   refused file and the lock. Default `sim/collector/.data`, which git ignores.
 
@@ -86,7 +86,7 @@ full round without trouble. A live check beside GSPro is the owner's, after the 
 Without a key: `SIM_HUB_URL` must be `http://127.0.0.1:<port>` or `http://localhost:<port>`. Any other
 address, and `https`, is refused at start with a plain message.
 
-With a key (`SIM_BAY` and `SIM_BAY_KEY` both set): `SIM_HUB_URL` is `https://<address>`, or, for a test
+With a key (`SIM_BAY` set, and the key file there): `SIM_HUB_URL` is `https://<address>`, or, for a test
 on this PC, `http://127.0.0.1:<port>` or `http://localhost:<port>`. Plain `http` to any other address
 is refused at start, key or no key: a key is never sent in the clear beyond this PC. A redirect from
 the server is never followed (nothing, and no key, goes to the address it names). Only the server's
@@ -161,7 +161,7 @@ The status word `server=` says why:
 
 In every case except `up` the batch stays and it tries again, the same records under the same number,
 waiting longer each time, at most 30 seconds; a `Retry-After` in whole seconds is honoured up to 30
-seconds. `key-refused` and `wrong-bay` wait the full 30 seconds each time: check `SIM_BAY_KEY` and
+seconds. `key-refused` and `wrong-bay` wait the full 30 seconds each time: check the key file (a new one is made by `npm run sim:bay-key` and enrolled again) and
 `SIM_BAY`, and ask for a new key if it was withdrawn. A 400 or 413 moves that batch to `refused.jsonl`
 and it is not retried; the number is not used up. The refused file gets that batch's line once, even
 if the write that follows it had to be tried again.
@@ -249,18 +249,18 @@ a wait).
   not stopped by it, and each posts every shot. Against the hosted server the second stream's first
   post replaces the first's as the one the server knows, and the first copy is refused with a `409` at
   its next post (`folder-refused`). Against a hub on this PC nothing refuses either, and the hub can
-  be left on an older version of a shot. So run one copy per bay PC; if two ran, do the step in
-  [If something went wrong](#if-something-went-wrong) for both data folders.
+  be left on an older version of a shot. So run one copy per bay PC; if two ran, stop both, keep both data folders and
+  choose exactly one: [Two copies ran on one GSPro file](#two-copies-ran-on-one-gspro-file).
 
 ## If something went wrong
 
-There is one step. **Stop the program, move the whole data folder aside (do not delete it, and do not
+There are two steps, and the cause says which. **If two copies of the program ever ran on one GSPro file (each with its own data folder), do not start with an empty data folder: do [Two copies ran on one GSPro file](#two-copies-ran-on-one-gspro-file).** For every other cause below (a folder or a file damaged, put back from a copy, or refused at start) the step is this one: **Stop the program, move the whole data folder aside (do not delete it, and do not
 put any of it back), and start the program with an empty data folder.**
 
 What that does: the program reads GSPro's file again and sends every shot still in it, at its latest
 version (the server answers `unchanged` for a shot it already holds in the same version and `revised`
-for one it holds in an older version). With the hosted server the empty folder is a new stream, which
-the server takes at its post 1 and knows from then on; the old folder's stream is refused from then on.
+for one it holds in an older version). **Against the hosted server an empty folder is a takeover:** it is a new stream, which
+the server takes at its post 1 and knows from then on, and the old folder's stream is refused from then on. It re-reads only what GSPro's file still holds.
 Shots that were waiting in the old folder and that GSPro's file no longer holds (an earlier round, or
 from before the file was emptied) are not sent: keep the folder you moved aside for that reason, but
 **never start the program on it again**: its waiting shots are older copies, and the program cannot tell
@@ -269,8 +269,8 @@ which round they belong to.
 The cases that lead here:
 
 - **A second window.** On the same data folder the second copy refuses to start and changed nothing:
-  close it and carry on, no step. If two copies ran with a data folder each, close both, and do the
-  step for each folder.
+  close it and carry on, no step. If two copies ran with a data folder each, close both and do
+  [Two copies ran on one GSPro file](#two-copies-ran-on-one-gspro-file), not the step above: an empty folder for each would be two takeovers.
 - **A start that is refused because of where the folder sent to.** The program prints
   `sim collector did not start: ` and one of these two lines, before GSPro's file is read or anything
   is sent, and ends with exit code 1:
@@ -299,11 +299,32 @@ The cases that lead here:
   are the same number with other records, an older number, a number missing, a stream it has had
   before, or a first post that is not number 1.
 
+### Two copies ran on one GSPro file
+
+Two copies, each with its own data folder, are not stopped by the folder lock, and each posts every shot. Against the hosted server the stream of the **last post the server took** is the one it
+still accepts; the other folder's next post is refused with a `409` (`folder-refused`). Do this, in this order, and nothing else:
+
+1. **Stop both copies** (Ctrl+C in each window). **Keep both data folders exactly as they are**: delete nothing, move nothing, put nothing back.
+2. **Choose exactly one copy**, and restart that one **on its own data folder, with no new stream** (the same `SIM_COLLECTOR_DATA` it had). Against the hosted server, which folder the server
+   still accepts is found by trying: start the program on one of the two folders. If its lines show `server=up` and the counts move, it is the folder the server accepts: it is your one copy, leave it running. If it prints
+   `the server does not expect this data folder` (`server=folder-refused`), it sent nothing and replaced nothing: stop it and start the **other** folder in the same way. Never start both at once.
+3. **Set the other folder aside** (a folder with its own name, somewhere that is not `SIM_COLLECTOR_DATA`) and **never start the program on it again**: its waiting shots are older copies of shots GSPro's file holds or the server already has, and the
+   program cannot tell which round they belong to.
+
+Why nothing is lost: both copies read the same GSPro file, so the copy you keep sends every shot the file still holds from its own position, and a shot the server already took is answered `unchanged` or `revised`. The server's stream for the bay is
+not replaced, so nothing the other copy posted is thrown away.
+
+**Against the hub on this PC** nothing refuses either copy and either folder is accepted: stop both, keep both folders, choose either one, restart it on its own folder, set the other aside and never start it. The hub holds the latest version of each shot it was sent; a copy that is
+behind sends the newer version again when GSPro's file next changes.
+
+**A new, empty data folder is only for a folder the server refuses at start** (the two refusals below), or one put back from a copy. It re-reads only what GSPro's file still holds, and against the hosted server it is a takeover: the server takes its post 1 as the bay's new stream and refuses every other stream
+from then on. Never use it to cure two copies: it throws away the position of both folders and puts a new stream over the one the server held.
+
 ## Reading the scores
 
 `npm run sim:scores` (`sim/cli/scores.ts`; it is a separate command, not part of this program) asks for
 this bay's rounds and prints the scorecard, in the text the other tools print one (`npm run sim:scorecard`,
-`npm run sim:replay`). It reads `SIM_HUB_URL`, `SIM_BAY` and `SIM_BAY_KEY` from the environment, never from
+`npm run sim:replay`). It reads `SIM_HUB_URL` and `SIM_BAY` from the environment and the key from the same key file, never from
 its arguments (any argument is refused with one line that does not repeat it), and checks them with this
 program's own checks: plain `http` only to this PC, a key needs a bay and an `https` address, a bay needs a
 key. With a key it asks `GET /v1/bays/<bay>/rounds` of the server; with none it asks a hub on this PC

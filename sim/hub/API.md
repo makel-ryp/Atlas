@@ -127,10 +127,11 @@ no `Host` check and no cross-origin support (no `Access-Control-*` header is sen
 with a fixed word that never carries anything from the request.
 
 **The key.** Every address except `/healthz` needs `Authorization: Bearer <key>`. A key belongs to one
-bay and is made by the key command (`npm run keys -- make <bay>`, shown once). The server keeps only the
-key's SHA-256 fingerprint. The check is made on every request, before the body is read, so a key that has
+bay. It is made on the bay PC (`npm run sim:bay-key`, which never shows it) and only its SHA-256 fingerprint is enrolled, by the owner, with `npm run keys -- add <bay> <fingerprint>`
+(`list` shows the first 8 characters of each fingerprint, the check value, which is not a credential; the bay name `zz-check` is reserved for the readiness check, `npm run check -- https://<domain>`).
+The server keeps only the key's SHA-256 fingerprint. The check is made on every request, before the body is read, so a key that has
 been withdrawn is refused from the next request on, with no restart. A fingerprint sent as a key is a
-wrong key. A key made by the key command begins with a letter or a digit (a key made before that may begin with `-` or `_`; it is taken all the same). A bay's name is 1 to 32 lower-case letters, digits and hyphens; the bay is in the address.
+wrong key. A key made by the set-up command or the key command begins with a letter or a digit (a key made before that may begin with `-` or `_`; it is taken all the same). A bay's name is 1 to 32 lower-case letters, digits and hyphens; the bay is in the address.
 
 **The two lanes.** Every request with a key-shaped bearer is looked up in the database, whatever its lane: the
 lane only decides which cap the lookup counts against, and never lets a request in. The server keeps in memory the
@@ -230,6 +231,8 @@ had not. A post is never answered `200` before its commit is known.
 seconds** (10 seconds if the writer died inside a transaction; 25 seconds by keepalives alone, for a peer that no longer
 answers at all), and a second copy takes the lock at its next try, every 2 seconds: **within 20 seconds** of the writer
 last answering.
+
+**Postgres 14 or later.** The writer sets `idle_session_timeout`, which older versions do not have. A database that refuses a session setting is not a passing trouble: the server prints `hosted: the database refused the session setting idle_session_timeout; this server needs Postgres 14 or later` (the setting and the floor, never the address) and ends with exit code 1. The deploy never turns healthy; a platform restart policy starts it again and the same line shows again.
 
 ## One writer, and what the status codes mean for a sender
 

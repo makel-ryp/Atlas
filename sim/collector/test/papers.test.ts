@@ -134,12 +134,12 @@ test('P5. RAILWAY.md: the four sentences of finding 14 are right, every "step N"
   assert.ok(flat(RAILWAY).includes('plain `npm ci` in that folder also installs `typescript`'), 'a plain npm ci also installs typescript');
   assert.equal(RAILWAY.includes('would answer for the wrong thing'), false, 'the health check sentence');
   assert.equal(RAILWAY.includes('to where the bay PC will read it'), false, 'a place for the key is named');
-  assert.ok(flat(RAILWAY).includes('paste it into the `setx SIM_BAY_KEY` line of step 8'), 'the place for the key');
+  assert.ok(flat(RAILWAY).includes('The bay PC makes its own key and keeps it in one file'), 'the place for the key (round 6: the bay PC makes it and keeps it in one file)');
   const headings = new Set([...RAILWAY.matchAll(/^## (\d+)\./gm)].map((m) => m[1]!));
   for (const m of RAILWAY.matchAll(/\bsteps? (\d+)/g)) assert.ok(headings.has(m[1]!), `step ${m[1]} exists`);
   assert.ok(flat(RAILWAY).includes('leave it empty. The repository\'s root has a settings file for another service'), 'papers.test.ts line 139');
   const step8 = RAILWAY.slice(RAILWAY.indexOf('## 8.'), RAILWAY.indexOf('## 9.'));
-  for (const need of ['npm ci', 'A new, empty data folder', 'setx SIM_HUB_URL', 'setx SIM_BAY ', 'setx SIM_BAY_KEY', 'setx SIM_COLLECTOR_DATA', 'open a new Command Prompt', 'npm run sim:collector', 'npm run sim:scores', 'The cost of that, plainly', 'any\nprogram that user runs can read it', 'is **not copied to the server** and stays on that hub', 'withdrawn (step 7)']) {
+  for (const need of ['npm ci', 'A new, empty data folder', 'setx SIM_HUB_URL', 'setx SIM_BAY ', 'setx SIM_COLLECTOR_DATA', 'open a new Command Prompt', 'npm run sim:collector', 'npm run sim:scores', 'The cost of that, plainly', 'any\nprogram that user runs can read it', 'is **not copied to the server** and stays on that hub', 'withdrawn (step 7)']) {
     assert.ok(step8.includes(need) || flat(step8).includes(flat(need)), `step 8 says: ${need}`);
   }
   // the root scripts the page names exist
@@ -181,7 +181,7 @@ test('P7. round 3: the post time limit, the two lanes, the sentence on extra fie
   }
   assert.ok(flat(RAILWAY).includes('A new key may be answered `busy` for a few seconds'), 'RAILWAY.md: the new key may be busy');
   // B8 and B6
-  assert.ok(flat(RAILWAY).includes('open that shell from the bay PC itself'));
+  assert.ok(flat(RAILWAY).includes('from your own computer, where you are signed in as yourself: never from the bay PC'));
   assert.ok(flat(RAILWAY).includes('`node -v`'));
   assert.ok(flat(RAILWAY).includes('git clone'));
   assert.ok(flat(RAILWAY).includes('After the PC restarts, start the program again by hand'));
@@ -262,4 +262,49 @@ test('P10. B5-r3: the program may show down or refusing-408; the time limit runs
 test('P11. A3-r3: the paper says a refused request that asked Connection: close is closed by the server when its body has ended or when the 2 seconds are over, and the code has the 2 seconds', () => {
   assert.ok(flat(API).includes('A request that asked `Connection: close` is closed by the server when its body has ended, or when the 2 seconds are over'));
   assert.ok(read('../../hub/src/hosted.ts').includes('setTimeout(() => socket.destroy(), 2000)'));
+});
+
+test('P12. round 6: the papers give the new key route, the readiness check, the Postgres floor and the two-copies step, and the old advice is gone', () => {
+  const R = flat(RAILWAY);
+  // the old route is gone
+  assert.equal(/setx SIM_BAY_KEY (?!"")/.test(RAILWAY), false, 'no setx line that sets a key');
+  for (const old of ['The simplest way for the key to reach the bay PC', 'railway logout', 'railway whoami', 'sign the tool out', 'private window']) assert.equal(R.includes(old), false, `RAILWAY.md no longer says: ${old}`);
+  // the new route, in the order the owner follows it
+  const order = ['npm run sim:bay-key', 'Carry the FULL fingerprint', 'Compare all 64 characters', 'npm run keys -- add <bay> <fingerprint>', 'Check the check value', 'Start the bay program (step 8), then run the readiness check'];
+  let at = -1;
+  for (const part of order) {
+    const i = R.indexOf(part, at + 1);
+    assert.ok(i > at, `RAILWAY.md step 7 says, in order: ${part}`);
+    at = i;
+  }
+  for (const need of ['by zip download only', 'never from the bay PC', 'A wrong enrolment is undone by `withdraw`', 'Replacing a key', 'only then', 'npm run check -- https://', 'writer ready: a test shot was committed and read back', 'zz-check', 'one small row per check', 'is not a credential', '32 bits of a one-way hash of a 256-bit random key']) {
+    assert.ok(R.includes(need) || R.toLowerCase().includes(need.toLowerCase()), `RAILWAY.md says: ${need}`);
+  }
+  assert.ok(RAILWAY.includes('## 10. After every redeploy'));
+  assert.ok(flat(HUB).includes('is not a credential'));
+  // the Postgres floor: in step 1 and in the hub README, and the line is the code's
+  const step1 = flat(RAILWAY.slice(RAILWAY.indexOf('## 1.'), RAILWAY.indexOf('## 2.')));
+  const line = 'hosted: the database refused the session setting idle_session_timeout; this server needs Postgres 14 or later';
+  assert.ok(step1.includes('Postgres 14 or later') && step1.includes(line), 'step 1 names the floor and the line the deploy log shows');
+  assert.ok(flat(HUB).includes('Postgres 14 or later') && flat(HUB).includes(line));
+  assert.ok(flat(API).includes(line));
+  assert.ok(read('../../hub/src/hosted.ts').includes('hosted: the database refused the session setting ${e.setting}; this server needs Postgres 14 or later'));
+  // the scripts the papers name exist
+  const root = (JSON.parse(read('../../../package.json')) as { scripts: Record<string, string> }).scripts;
+  const sim = (JSON.parse(read('../../package.json')) as { scripts: Record<string, string> }).scripts;
+  assert.ok(root['sim:bay-key'], 'sim:bay-key is a root script');
+  assert.ok(sim.keys && sim.check, 'keys and check are scripts of sim/');
+  // two copies: one step, in the collector README, the hub README and RAILWAY.md; the old advice is gone
+  const C = flat(COLLECTOR);
+  assert.ok(C.includes('### Two copies ran on one GSPro file'));
+  assert.ok(C.includes('Stop both copies') && C.includes('Keep both data folders') && C.includes('Choose exactly one copy') && C.includes('with no new stream'));
+  assert.ok(C.includes('A new, empty data folder is only for a folder the server refuses at start') && C.includes('is a takeover'));
+  assert.equal(C.includes('and do the step for each folder'), false, 'the old advice for two copies is gone');
+  assert.equal(C.includes('do the step in [If something went wrong](#if-something-went-wrong) for both data folders'), false);
+  assert.ok(flat(HUB).includes('stop both, keep both data folders, choose exactly one') && flat(HUB).includes('is a takeover'));
+  assert.ok(R.includes('choose exactly one copy') && R.includes('do not start with an empty folder yet'));
+  // the line the program prints when the server refuses a folder no longer says to start with an empty one
+  const program = read('../src/program.ts');
+  assert.equal(/start again with an empty one/.test(program), false);
+  assert.ok(program.includes('keep both folders and choose one'));
 });

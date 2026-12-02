@@ -24,12 +24,17 @@ The lines are `SIM_HUB_DATABASE_URL is set but empty: set it to the database add
 With neither set, the hub above starts as it always did.
 
 - **Keys.** Every address but `/healthz` needs `Authorization: Bearer <key>`; a key belongs to one bay and
-  reads and writes that bay only. Keys are made, withdrawn and listed by a command run where
-  `SIM_HUB_DATABASE_URL` is set: `npm run keys -- make <bay>` (the key is printed once and cannot be
-  shown again), `npm run keys -- withdraw <bay> [<number>]` (a bay may hold several live keys, so a key can
-  be replaced before the old one is withdrawn; with one live key the number can be left out), and
-  `npm run keys -- list` (bay names, numbers and dates; never a key). The server stores only each key's
-  SHA-256 fingerprint. A withdrawn key is refused from the next request on, without a restart.
+  reads and writes that bay only. **A bay's key is made on the bay PC and never shown:** `npm run sim:bay-key` there makes 32
+  random bytes, keeps them in one file in that Windows user's own profile and prints only the full SHA-256 fingerprint and its
+  first 8 characters (the check value). The owner takes the full fingerprint to his own computer by a way he trusts, compares all of it, and enrols it with a command run where
+  `SIM_HUB_DATABASE_URL` is set: `npm run keys -- add <bay> <fingerprint>` (only a full fingerprint of 64 hexadecimal characters; never one already enrolled, never the reserved bay `zz-check`;
+  it prints the bay, the key number and the check value). `npm run keys -- withdraw <bay> [<number>]` (a bay may hold several live keys, so a key can
+  be replaced before the old one is withdrawn, and a wrong enrolment is undone; with one live key the number can be left out), and
+  `npm run keys -- list` (bay names, numbers, the check value of each key and dates; never a key and never a whole fingerprint). The check value is not a credential: it is 32 bits of a one-way hash of a 256-bit random key, so it neither opens the server nor helps guess the key. `npm run keys -- make <bay>`
+  (prints a key once) is kept for the tests and is **not** for a bay: it shows a secret. The server stores only each key's
+  SHA-256 fingerprint. A withdrawn key is refused from the next request on, without a restart. The steps are in [RAILWAY.md](RAILWAY.md), step 7.
+- **Writer readiness is its own check, not `/healthz`.** `npm run check -- https://<domain>` (in the service's shell, from the owner's own computer) makes a temporary key for the reserved test bay `zz-check`,
+  in memory and never printed, posts one made-up shot (plainly test data) as post 1 of a new stream for that bay, reads it back with the key and withdraws the key in every ending (and at its start, any key an earlier check that died left). It prints `writer ready: a test shot was committed and read back`, or the status and one plain line, and exits non-zero on a fail. It never touches a real bay's stream, accepts `https` and loopback `http` only, never follows a redirect, and every wait has a deadline. One small post row per check stays under `zz-check` for ever.
 - **Numbered posts.** Each post carries `Sim-Stream` and `Sim-Post`; the server takes the next number of a
   bay's current stream, answers the same number with the same records again (with the first answer's text,
   byte for byte, also after a restart), or takes post 1 of a new stream, and refuses everything else with a
@@ -88,9 +93,10 @@ With neither set, the hub above starts as it always did.
     not in the reviewer's list: the keepalives cannot act while the other end still answers them (a proxy that keeps the
     socket open), but a writer that no longer pings is idle, and the database ends an idle session of 15 s. **So a
     dead writer's session, and the advisory lock with it, is let go within 15 seconds** (10 seconds when it died inside
-    a transaction), and a second copy takes the lock at its next try (every 2 s): **within 20 seconds**. If Postgres is
-    older than version 14 it has no `idle_session_timeout`; the writer then does not connect (the deploy log
-    repeats `hosted: database not ready (error), trying again`), so use Postgres 14 or later.
+    a transaction), and a second copy takes the lock at its next try (every 2 s): **within 20 seconds**. **Postgres 14 or later is
+    needed:** an older one has no `idle_session_timeout`, and a database that refuses a session setting is not a passing trouble. The server prints one plain line,
+    `hosted: the database refused the session setting idle_session_timeout; this server needs Postgres 14 or later` (the setting's name and the floor; nothing of the database address), and ends (exit code 1) instead of trying again for ever: a server that listened, answered `/healthz` and
+    never became ready would look well. The deploy never turns healthy, so an earlier deploy keeps running, and the platform's restart policy (`RAILWAY.md` step 3) starts it again, which prints the same line each time.
   - **The key command** (`npm run keys`) has 15 s to connect, 10 s for each statement and 60 s in all; past one it
     prints one line (`the database did not answer ...`) and exits 1. It never prints the address.
   - **Limits: a commit over the deadline.** On a database that is slow but healthy, a commit that takes longer than
@@ -101,6 +107,10 @@ With neither set, the hub above starts as it always did.
     the posts grow. What the operator does: check the database service's load and size in Railway, give it more
     resources or fewer concurrent writers, and if it is the read-back that is slow, that is the sign that "every
     post is kept for ever" has reached its limit. The deadline is `postDeadlineMs` in `createHosted`.
+- **Two copies of the bay program on one GSPro file.** The hosted server's current stream for a bay is the stream of the last post it took. After two copies ran, each with its own data folder, the folder the server
+  still accepts is the one that sent the last post it took; the other folder's next post is a `409` (`old_stream`). Against the hub on this PC nothing refuses either. The step is in the
+  [collector README](../collector/README.md), "If something went wrong": stop both, keep both data folders, choose exactly one, restart that one on its own folder with no new stream, and set the other aside and never start it.
+  A new, empty data folder is only for a folder the server refuses at start, or one put back from a copy; it re-reads only what GSPro's file still holds and, against the hosted server, is a takeover of the bay's stream.
 - **Port.** It listens on `PORT` (default 8080) on all IPv4 interfaces (`0.0.0.0`). It does not listen on
   IPv6. If a platform's private network reaches services over IPv6 only, that needs a change here.
 - **Console.** Methods, fixed address words, status codes, bay names and counts. Never a key, a
@@ -116,12 +126,13 @@ With neither set, the hub above starts as it always did.
 npm run sim:hub      # starts it; prints one line saying where it listens
 npm run sim:replay   # posts the 38 recorded copies to it, then prints the scorecard
 npm run sim:scores   # reads a bay's rounds back and prints the scorecard (the hosted server, or this hub)
+npm run sim:bay-key  # on a bay PC: makes the bay's key in a file there, prints its fingerprint (never the key)
 ```
 
 `sim:hub` reads `SIM_HUB_PORT` (default 5077) and `SIM_HUB_DATA` (default `sim/hub/.data`, which
 git ignores). `sim:replay` takes `--url` (default `http://127.0.0.1:5077`):
-`npm run sim:replay -- --url http://127.0.0.1:5078`. `sim:scores` takes no argument: it reads `SIM_HUB_URL`,
-`SIM_BAY` and `SIM_BAY_KEY` from the environment, with a key from the hosted server and with none from a hub
+`npm run sim:replay -- --url http://127.0.0.1:5078`. `sim:scores` takes no argument: it reads `SIM_HUB_URL` and
+`SIM_BAY` from the environment and the key from the bay PC's key file, with a key from the hosted server and with none from a hub
 on this PC; see "Reading the scores" in the [collector README](../collector/README.md).
 
 ## Where the data is

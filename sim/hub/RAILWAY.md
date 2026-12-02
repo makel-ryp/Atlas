@@ -12,7 +12,7 @@ there. What the code does is in [README.md](README.md) and [API.md](API.md) (ver
 ## 1. The database
 
 In the project, have one Postgres database service (this note calls it `Postgres`; if yours is named
-otherwise, use its name in step 4). **Never add Public Access (a public address) to it**, and check that
+otherwise, use its name in step 4). **It must be Postgres 14 or later:** the server sets `idle_session_timeout` on its writer session (so a dead writer's lock is let go, step 3), and that setting does not exist before 14. A database that is older refuses it, and the deploy log then shows, once and in plain words, `hosted: the database refused the session setting idle_session_timeout; this server needs Postgres 14 or later`: the server ends (exit code 1), so the deploy never turns healthy and an earlier deploy, if there is one, keeps running; the restart policy of step 3 starts it again and the same line shows again at each start, so look for it. The fix is a database of 14 or later, not a setting here. **Never add Public Access (a public address) to it**, and check that
 it has none: a new Railway Postgres may come with a public address (a TCP proxy) already switched on.
 Open the database service's settings, find its networking section, and if a public address or a TCP
 proxy is listed there, remove it. Only then go on. (Those names are from Railway's docs as recalled, not
@@ -88,7 +88,7 @@ Deploy it (**Deploy Latest Commit**). Then look at, in this order:
    `sim hub (hosted) listening on port <n>`, `hosted: connected to the database, waiting for the writer
    lock`, `hosted: holding the writer lock, reading posts back`, then `hosted: ready, 0 posts read back
    for 0 bays` (the number of posts is 0 only on the very first deploy). A line `hosted: database not ready (<code>), trying again` means the variable in step 4
-   does not reach the database: check the reference and the service name. One of the lines of step 4
+   does not reach the database: check the reference and the service name. The line `hosted: the database refused the session setting idle_session_timeout; this server needs Postgres 14 or later` means the database is older than 14 (step 1). One of the lines of step 4
    instead means the variable is missing or empty.
 3. **The health check passes** and the deploy goes live. If it never passes although the log says
    "listening": the server listens on all IPv4 addresses (`0.0.0.0`) only, not on IPv6, and this was not
@@ -104,7 +104,7 @@ the number `<n>` from the deploy log's line `sim hub (hosted) listening on port 
 sets `PORT` itself and the server reads it; nothing else is needed from you.
 
 Then check that **a request over `https` is answered.** Open `https://<the generated domain>/healthz` in a
-browser: `{"ok":true}`. Any other address, with no key, answers `401`: that is right, and shows the server
+browser: `{"ok":true}`. (That shows the server is up, not that it is ready to write: the readiness check of step 7 does that.) Any other address, with no key, answers `401`: that is right, and shows the server
 (not Railway's own error page) is answering. If instead Railway's own error page shows (it says the
 application did not respond) while the health check in step 5 passed, the most likely cause is a wrong
 port on the domain: the health check reaches the server on `PORT`, the public address on the port you
@@ -112,68 +112,95 @@ typed. Change the domain's port, in the service's networking settings, to the nu
 `listening on port <n>` line, and open the address again. Only if the port is right is IPv6 the next
 thing to look at (step 5, check 3).
 
-## 7. The first key
+## 7. The bay's key
 
-A key is made by a command that reads `SIM_HUB_DATABASE_URL`. Run it inside the running service, where
-that variable is set and the database is private (once the check in step 1 is done): open a shell in
-the service (Railway's command-line tool has `railway ssh` for that; again from its docs, not seen), then, in the folder that holds
-the service's `package.json`. **The simplest way for the key to reach the bay PC is to open that shell
-from the bay PC itself** (install Railway's command-line tool on the bay PC and sign in there): the key
-is then shown on that PC, copied there and pasted into the `setx` line of step 8, and typed nowhere.
-If the shell is opened on another PC, carry the key by a way that keeps no copy of it, and never by chat,
-email or a ticket.
+**The rule: a key is never shown, typed, carried or put in a command.** The bay PC makes its own key and keeps
+it in one file; you enrol only the key's fingerprint, from your own computer, so enrolment stays under your control.
+**The bay PC is never signed in to Railway or to GitHub**, and the key is never made in the service's shell.
 
-**Sign the bay PC out again; never leave it signed in.** While the bay PC is signed in to Railway's
-tool, anyone at that PC can open the service's shell, read the service's variables (the database address
-with its password among them) and reach your other Railway projects. So:
-
-- do the tool's sign-in (it opens a browser) in a **private window**, and close that window once the
-  tool says you are signed in;
-- as soon as the key is in the `setx SIM_BAY_KEY` line of step 8, **sign the tool out** (`railway logout`)
-  and check that it says so (`railway whoami` should then say you are not signed in); both command names
-  are from Railway's docs, not seen;
-- never leave the bay PC signed in to Railway, or to GitHub (step 8).
-
-The other way is to make the key on your own computer and carry it to the bay PC by a way that keeps no
-copy (typed by hand from your screen, for example). **Recommended: the bay PC, with the sign-out**,
-because the key then never leaves the PC that uses it and is never retyped; the sign-out is the one step
-not to skip.
-
-
-```
-npm run keys -- make <bay>
-npm run keys -- list
-npm run keys -- withdraw <bay> [<number>]
-```
-
-`<bay>` is 1 to 32 lower-case letters, digits and hyphens. `make` prints the key **once**; select and
-copy it at once, and paste it into the `setx SIM_BAY_KEY` line of step 8 on the bay PC (not into a
-chat, an email, a ticket or a Railway variable). A key is 43 characters of letters, digits, `-` and `_`,
-and **the key command makes keys that begin with a letter or a digit, so they are plain to type**. A key
-made before that may begin with `-` or `_`; the server takes it all the same. The server keeps only a
-fingerprint, so a lost key is withdrawn and a new one made. `list` shows bay names, key
-numbers and dates, never a key. A bay can hold two live keys, so a new key can be in use before the old
-one is withdrawn; with two, `withdraw` needs the number from `list`. A withdrawn key is refused from the
-next request on, with no restart.
-
-## 8. The bay PC
-
-Everything here is typed on the bay PC, in a **Command Prompt** (not PowerShell), as the Windows user
-who runs GSPro. Nothing here has been run on a bay PC; the first time is yours.
-
-**What must be on the PC.** Node 22.12 or later (`node -v` in a Command Prompt shows the version; it must
-say `v22.12` or a later number), and a copy of this repository in a folder of your choice (this page
-calls it `<the copy>`; `cd /d <the copy>` takes a Command Prompt there). The repository is private, so the
-copy comes either from `git clone` signed in as yourself, or from the repository's page, signed in, as a
-downloaded zip that you unpack. Either way, sign in to GitHub in a **private window** and close it
-afterwards. `git clone` on Windows usually keeps your GitHub sign-in in the Windows Credential Manager:
-after the clone (and after each update), remove it there (Control Panel, Credential Manager, Windows
-Credentials, the entry whose name begins `git:` and names github.com), so the bay PC is not left signed
-in to GitHub. The zip download keeps nothing. In `<the copy>`, once, and again after the copy is updated:
+**a. Get the bay PC ready.** It needs Node 22.12 or later (`node -v` in a Command Prompt shows the version; it must
+say `v22.12` or a later number) and a copy of this repository in a folder of your choice (this page calls it
+`<the copy>`; `cd /d <the copy>` takes a Command Prompt there). **The copy comes by zip download only:** on your own computer, signed in to GitHub as
+yourself, download the repository's zip from its page and carry the file to the bay PC (a memory stick, for example), and unpack it there.
+Do not use `git clone` on the bay PC and do not sign in to GitHub there: a clone keeps a sign-in in the Windows
+Credential Manager, and a sign-in on the bay PC is exactly what this route avoids. The zip keeps nothing. In
+`<the copy>`, once, and again after the copy is updated:
 
 ```
 npm ci
 ```
+
+**b. Make the key, on the bay PC.** In a Command Prompt, in `<the copy>`, as the Windows user who runs GSPro:
+
+```
+npm run sim:bay-key
+```
+
+The command makes 32 random bytes itself and stores them as the key in one file, `AtlasSimBay\bay-key` under that user's
+`%LOCALAPPDATA%` folder: inside that Windows user's own profile, outside the data folder and outside `<the copy>`, readable
+only by that user, the administrators and SYSTEM. It **never shows the key**. It prints where it wrote the file, the **full fingerprint**
+(SHA-256 of the key, 64 hexadecimal characters) and the **check value** (the first 8 characters of the fingerprint). Run again, it
+makes a new key, replaces the file and says so (the old key stays enrolled on the server until you withdraw it, see "Replacing a key" below).
+`npm run sim:bay-key -- remove` removes the file, with one plain line. The key is never an argument, a setting or a
+line in the window: there is nothing to type and nothing to clear from the window's history.
+
+**c. Carry the FULL fingerprint to your own computer by a way you trust for that bay.** Read it off that bay PC's screen
+yourself, or take a photo of the screen yourself. A line of chat or an email is acceptable for a fingerprint only if you are sure it came from that PC, because
+**a swapped fingerprint would enrol someone else's key for that bay.** The fingerprint is not a secret (it opens nothing), but it
+must be the right one. **Compare all 64 characters** with what the bay PC shows before you enrol it: not the first few.
+
+**d. Enrol it, on your own computer.** Open a shell in the service (Railway's command-line tool has `railway ssh` for that; from its
+docs, not seen), **from your own computer, where you are signed in as yourself: never from the bay PC.** In the folder that holds the
+service's `package.json`:
+
+```
+npm run keys -- add <bay> <fingerprint>
+npm run keys -- list
+npm run keys -- withdraw <bay> [<number>]
+```
+
+`<bay>` is 1 to 32 lower-case letters, digits and hyphens. `add` takes only a full fingerprint (exactly 64 hexadecimal characters); it refuses one that is
+too short, too long or not hexadecimal, one that is already enrolled (for any bay), and the bay name `zz-check`, which only the readiness check may hold a key for. It prints the bay, the key
+number and the check value, never more: `key <n> enrolled for bay <bay>, check value <8 characters>.` The server keeps only fingerprints, so a lost key is withdrawn and a new one made on the bay PC.
+A bay can hold two live keys, so a new key can be in use before the old one is withdrawn; with two, `withdraw` needs the number from `list`. A withdrawn key is refused from the
+next request on, with no restart. (`make <bay>` still exists for the tests: it prints a key in your shell, so it is not the way to make a bay's key. Do not use it for a bay; the key command makes keys that begin with a letter or a digit, so they are plain to type; the set-up command does the same, and a server takes a key that begins with `-` or `_` all the same.)
+
+**e. Check the check value.** `list` shows, beside each key, its number, its check value and its dates, never a key and never a whole
+fingerprint. Compare the check value on the line you just enrolled with the one the bay PC printed. (The check value is not a credential:
+it is 32 bits of a one-way hash of a 256-bit random key, so it neither opens the server nor helps guess the key.)
+
+**f. Start the bay program (step 8), then run the readiness check (below).**
+
+**A wrong enrolment is undone by `withdraw`.** If the fingerprint you enrolled was not that bay's (a wrong bay name, a swapped fingerprint), find the key in `npm run keys -- list`
+by its bay and its check value, and run `npm run keys -- withdraw <bay> <number>` with that number. A key that is withdrawn is refused from its next request.
+A `401` from the readiness check or from the bay program only shows that the real bay's key was refused; it does not undo the enrolment of a wrong key, so compare before you enrol.
+
+**Replacing a key** (a key that may have been seen, or a new bay PC): on the bay PC run `npm run sim:bay-key` again (it replaces the file; the running program
+keeps the old key in memory until it is restarted); carry the new fingerprint and `add` it as above (the bay then has two live keys, both work); stop and start the
+bay program and see it accepted (`server=up` in its lines, and the readiness check passes); **only then** `withdraw <bay> <the old number>`. Keep the old key
+live until the new one has passed, so the bay is never without one.
+
+**The readiness check.** `/healthz` is not writer readiness: a server that is still waiting for the writer lock (a rollout) answers it `200`. After the first key, and after every redeploy,
+in the service's shell on your own computer:
+
+```
+npm run check -- https://<the generated domain>
+```
+
+It makes a temporary key for the test bay `zz-check`, in memory, never printed; posts one made-up shot (the player `ZZTEST-CHECK-<8 characters>`) as post 1 of a new stream for that bay; reads it back with the key; and withdraws the key,
+also when a step fails or you press Ctrl+C. It also withdraws a key an earlier check that died left behind. It accepts `https` and `http` on this computer only, never follows a redirect, and every wait has a deadline. It never prints a key or a
+fingerprint, and it never touches a real bay's stream or view.
+
+- **A pass** is one line, exit code 0: `writer ready: a test shot was committed and read back`.
+- **A fail** is one line with the status, exit code 1 (for example `check failed (503): the server is not ready to take a post ...`). A `503` after a redeploy usually means the new copy is
+  still waiting for the writer lock or reading its posts back: wait a minute and run it again; if it stays, read the deploy log (step 5). `401` means the address is not served from this database. `no answer` means nothing answered in time.
+- **The cost:** one small row per check (the post) stays for ever under the bay name `zz-check`, with its stream; nothing else does (the key is withdrawn).
+
+## 8. The bay PC
+
+Everything here is typed on the bay PC, in a **Command Prompt** (not PowerShell), as the Windows user
+who runs GSPro, after step 7 (its parts a to e). Nothing here has been run on a bay PC; the first time is yours.
+After the copy is updated, run `npm ci` again in `<the copy>`.
 
 **A new, empty data folder, for the first start with a key.** The bay program keeps its own data
 folder, and a data folder belongs to one server address and one bay for good. If it has already sent
@@ -187,26 +214,26 @@ bay needs another new folder again.
 
 **The settings, once.** In the Command Prompt, one line each (the last one has its quotes, because a
 folder name may hold a space; `%USERPROFILE%` is the signed-in user's own folder, and `sim-bay-data` a
-name for the new folder):
+name for the new folder). **There is no line for the key:** the program reads it from its file (step 7, b).
 
 ```
 setx SIM_HUB_URL https://<the generated domain>
 setx SIM_BAY <bay>
-setx SIM_BAY_KEY <the key>
 setx SIM_COLLECTOR_DATA "%USERPROFILE%\sim-bay-data"
 ```
 
 `setx` stores each value for that Windows user, so every window opened afterwards has it, and it
 survives a restart of the PC. A window that is already open does not: **open a new Command Prompt
-after the four lines.** `setx` must say that it saved the value; an error, or its help text, means it
+after the three lines.** `setx` must say that it saved the value; an error, or its help text, means it
 did not. To check, in the new window: `echo %SIM_HUB_URL%`, `echo %SIM_BAY%` and
-`echo %SIM_COLLECTOR_DATA%` show the three that are not secret. The settings are described in the
-[collector README](../collector/README.md).
+`echo %SIM_COLLECTOR_DATA%`. The settings are described in the [collector README](../collector/README.md).
+**A `SIM_BAY_KEY` setting left from an older version of this page** makes the program refuse to start (with one line that says
+so): clear it with `setx SIM_BAY_KEY ""` in a Command Prompt, open a new window, and ask for that key to be withdrawn (step 7), because it sat in that user's settings.
 
-**The cost of that, plainly.** The key then sits in that Windows user's own settings, where any
+**The cost of that, plainly.** The key sits in a file in that Windows user's own folder, readable only by that user, the administrators and SYSTEM, and any
 program that user runs can read it, and anyone who can use this PC as that user can read it. It is not
-in a file of the repository. A key that may have been seen by anyone else is withdrawn (step 7) and a
-new one made; then the `setx SIM_BAY_KEY` line is typed again, with the new key.
+in a file of the repository, not in the data folder, not in a setting and not in a window. A key that may have been seen by anyone else is withdrawn (step 7) and a
+new one made on the bay PC.
 
 **Start it.** In a new Command Prompt, in `<the copy>`:
 
@@ -217,10 +244,11 @@ npm run sim:collector
 It prints `sim collector started: reads the GSPro round file, never writes it, sends to the server as bay <bay>`,
 the name of the round file it watches, and then one line of counts and states whenever one changes, for
 example `copies=12 queued=9 sent=9 refused=0 pending=0 server=up file=ok`. Leave that window open while
-GSPro runs; Ctrl+C stops it. Play a hole: the counts move and `server=up` stays.
+GSPro runs; Ctrl+C stops it. Play a hole: the counts move and `server=up` stays. The program reads the key file when it starts. A missing, empty or
+misshapen file, or `SIM_BAY_KEY` set as well, is a refused start with one plain line that holds nothing of the file.
 
 **After the PC restarts, start the program again by hand** (the same line, in a new Command Prompt, in
-`<the copy>`): the four settings survive a restart, the program does not start itself. Ctrl+C lets go of
+`<the copy>`): the three settings survive a restart, the program does not start itself. Ctrl+C lets go of
 its data folder's lock; a program that was ended in any other way (a closed window, a restart) leaves the
 lock, and the next start replaces it and prints one line first, `sim collector: the copy that held this
 data folder (process <n>) is gone; its lock was replaced`.
@@ -243,9 +271,9 @@ the details.
 
 If it does not start, it prints a line, `sim collector did not start: ` and the reason, and ends (that
 can be the second line: after a program that was ended by force, the line about its lock being replaced
-comes first). Two of the reasons are about the data folder (the line also says to stop the program and move the data
+comes first). Four of the reasons are about the key: `SIM_BAY_KEY` is set in the environment, there is no key file, the key file is empty, or it is not a key the program can send (the line holds nothing of the file; make the key again with `npm run sim:bay-key` and enrol it, step 7). Two of the reasons are about the data folder (the line also says to stop the program and move the data
 folder aside; here that means: choose another new folder name in the last `setx` line, open a new window
-and start again):
+and start again. A new folder is a new stream, which the hosted server takes as a takeover, and it re-reads only what GSPro's file still holds):
 
 - `This data folder has already sent shots to another server address or another bay than the ones set now (SIM_HUB_URL, SIM_BAY). A data folder belongs to one server and one bay for good. Stop the program and move the data folder aside (it may hold shots not yet sent), then start again.`
 - `This data folder has sent or queued shots, but it was used before it recorded where it sends to (for example by a hub on this PC), so it cannot be used for a server with a key: the shots it has already sent would never reach that server. Stop the program and move the data folder aside (it may hold shots not yet sent), then start again.`
@@ -256,8 +284,8 @@ and start again):
 npm run sim:scores
 ```
 
-It reads the same three settings (never from what you type after the command: it refuses any
-argument, so the key is never in the window's history), asks the server for this bay's rounds and
+It reads the same settings and the same key file (never from what you type after the command: it refuses any
+argument, so nothing secret is ever in the window's history), asks the server for this bay's rounds and
 prints the scorecard, one line per player per round, as the other tools print one. On any answer but
 a good one it prints the status number and one plain line, nothing of the answer and never the key
 or the address: `401` is the key not accepted, `403` the key is for another bay, `503` the server is
@@ -271,13 +299,13 @@ answered `503 busy` (the program shows `server=busy` and tries again by itself);
 
 **What the three status words in the program's lines mean** (the others are in the collector README):
 
-- `key-refused`: the server answered `401`: it does not accept this key (wrong, or withdrawn). Check
-  `SIM_BAY_KEY`, or make a new key (step 7).
+- `key-refused`: the server answered `401`: it does not accept this key (wrong, or withdrawn). The key
+  file on this PC is not what was enrolled: make a new key with `npm run sim:bay-key` and enrol it (step 7), then restart the program.
 - `wrong-bay`: the server answered `403`: the key is for another bay than `SIM_BAY`. Check `SIM_BAY`.
 - `folder-refused`: the server answered `409`: it does not expect this data folder. Nothing more is
-  sent until the program is restarted; it keeps reading GSPro's file. Stop it, choose another new
-  folder name in the last `setx` line, open a new window and start again (see "If something went
-  wrong" in the collector README).
+  sent until the program is restarted; it keeps reading GSPro's file. **Stop it, and do not start with an empty folder yet.** If two copies of the program ever ran on this
+  GSPro file, follow "If something went wrong" in the collector README: stop both, keep both data folders, choose exactly one copy, and reconcile before any stream is replaced.
+  A new, empty folder is only for a folder the server refuses at start, or one put back from a copy.
 
 ## 9. A note on Railway's settings files
 
@@ -288,3 +316,17 @@ this service does not rely on it; if the first build log shows that service's st
 check path being applied to this one, stop and ask. Railway's replacement, `.railway/railway.ts`, is
 applied with its command-line tool and not read on deploy; whether to use it is your call, and nothing
 here is built on it.
+
+## 10. After every redeploy
+
+`/healthz` answers `200` even while a new copy is only waiting for the writer lock, so it is not writer readiness. After every redeploy, and after the first key, run the check from step 7, in the service's shell on your own computer:
+
+```
+npm run check -- https://<the generated domain>
+```
+
+- **A pass** is one line: `writer ready: a test shot was committed and read back` (exit code 0). The new copy holds the writer lock and a post was committed and read back with a key.
+- **A fail** is one line with the status, for example `check failed (503): ...` (exit code 1). Wait a minute and run it again; if it stays, read the deploy log (step 5) for the lines of a server that is not ready, and do not point the bay programs at it.
+- One small row per check stays for ever under the test bay `zz-check`; the key the check makes is withdrawn every time.
+
+Also verify a keyed read for a real bay with `npm run sim:scores` on its PC (the bay program's lines show `server=up`).
