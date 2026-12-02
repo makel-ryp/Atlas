@@ -12,9 +12,13 @@ there. What the code does is in [README.md](README.md) and [API.md](API.md) (ver
 ## 1. The database
 
 In the project, have one Postgres database service (this note calls it `Postgres`; if yours is named
-otherwise, use its name in step 5). **Never add Public Access (a public address) to it.** The server
-reaches it over the project's private network, and so does the key command (step 7). The server makes
-its own tables when they are missing.
+otherwise, use its name in step 4). **Never add Public Access (a public address) to it**, and check that
+it has none: a new Railway Postgres may come with a public address (a TCP proxy) already switched on.
+Open the database service's settings, find its networking section, and if a public address or a TCP
+proxy is listed there, remove it. Only then go on. (Those names are from Railway's docs as recalled, not
+seen on screen.) Once that check is done, the database is private: the server reaches it over the
+project's private network, and so does the key command (step 7). The server makes its own tables when
+they are missing.
 
 ## 2. The service
 
@@ -37,13 +41,15 @@ New service, from the GitHub repo, on the branch **`forge-port`** (after the car
   service (see step 9).
 - **Automatic deployments: off** on the connected branch, so a merge into `forge-port` is not a release
   by itself. A deploy is then started by hand: on the service, **Deploy Latest Commit**.
+- **Restart policy: Always.** The server ends itself (exit code 1) when a write to its database fails or
+  its outcome is not known, and relies on Railway to start it again, which then reads the truth back.
+  With **On Failure** and a cap on retries, a database outage longer than those retries leaves the service
+  stopped until someone presses **Deploy Latest Commit**. If your plan does not offer Always, choose On
+  Failure with the highest number of retries it allows, and after any database outage check that the
+  service is running again. These names were not read in Railway's docs for this card and are not seen on
+  screen: trust the screen.
 
-## 4. A public address
-
-**Generate Domain** on the service. If Railway asks which port, it is the value of `PORT` that Railway
-sets itself; the server reads `PORT` and needs nothing from you.
-
-## 5. The one variable
+## 4. The one variable
 
 On the service, one variable: `SIM_HUB_DATABASE_URL`, as a **reference** to the database service's
 `DATABASE_URL`, written `${{Postgres.DATABASE_URL}}` when that service is named `Postgres`. Do not paste
@@ -59,7 +65,7 @@ It listens on `127.0.0.1:5077`, so on Railway its health check could never pass;
 shows `sim hub listening on http://127.0.0.1:5077 (this PC only, no sign-in)`, the hosted server is
 not what is running: check this step.
 
-## 6. The first deploy
+## 5. The first deploy
 
 Deploy it (**Deploy Latest Commit**). Then look at, in this order:
 
@@ -68,27 +74,58 @@ Deploy it (**Deploy Latest Commit**). Then look at, in this order:
 2. **The deploy log:** these lines: `hosted: listening, waiting for the writer lock`,
    `sim hub (hosted) listening on port <n>`, `hosted: connected to the database, waiting for the writer
    lock`, `hosted: holding the writer lock, reading posts back`, then `hosted: ready, 0 posts read back
-   for 0 bays` (the number of posts is 0 only on the very first deploy). A line `hosted: database not ready (<code>), trying again` means the variable in step 5
-   does not reach the database: check the reference and the service name. One of the lines of step 5
+   for 0 bays` (the number of posts is 0 only on the very first deploy). A line `hosted: database not ready (<code>), trying again` means the variable in step 4
+   does not reach the database: check the reference and the service name. One of the lines of step 4
    instead means the variable is missing or empty.
 3. **The health check passes** and the deploy goes live. If it never passes although the log says
    "listening": the server listens on all IPv4 addresses (`0.0.0.0`) only, not on IPv6, and this was not
    tested on Railway. If Railway's check or its private network needs IPv6, say so; the fix is one line
    in the server, not a setting.
-4. **A request over `https` is answered.** Open `https://<the generated domain>/healthz` in a browser:
-   `{"ok":true}`. Any other address, with no key, answers `401`: that is right, and shows the server (not
-   Railway's own error page) is answering.
+
+The service has no public address yet: that is the next step.
+
+## 6. A public address
+
+Only now, after the first deploy: **Generate Domain** on the service. If Railway asks which port, type
+the number `<n>` from the deploy log's line `sim hub (hosted) listening on port <n>` (step 5). Railway
+sets `PORT` itself and the server reads it; nothing else is needed from you.
+
+Then check that **a request over `https` is answered.** Open `https://<the generated domain>/healthz` in a
+browser: `{"ok":true}`. Any other address, with no key, answers `401`: that is right, and shows the server
+(not Railway's own error page) is answering. If instead Railway's own error page shows (it says the
+application did not respond) while the health check in step 5 passed, the most likely cause is a wrong
+port on the domain: the health check reaches the server on `PORT`, the public address on the port you
+typed. Change the domain's port, in the service's networking settings, to the number from the
+`listening on port <n>` line, and open the address again. Only if the port is right is IPv6 the next
+thing to look at (step 5, check 3).
 
 ## 7. The first key
 
 A key is made by a command that reads `SIM_HUB_DATABASE_URL`. Run it inside the running service, where
-that variable is set and the database is private: open a shell in the service (Railway's command-line
-tool has `railway ssh` for that; again from its docs, not seen), then, in the folder that holds
+that variable is set and the database is private (once the check in step 1 is done): open a shell in
+the service (Railway's command-line tool has `railway ssh` for that; again from its docs, not seen), then, in the folder that holds
 the service's `package.json`. **The simplest way for the key to reach the bay PC is to open that shell
 from the bay PC itself** (install Railway's command-line tool on the bay PC and sign in there): the key
 is then shown on that PC, copied there and pasted into the `setx` line of step 8, and typed nowhere.
 If the shell is opened on another PC, carry the key by a way that keeps no copy of it, and never by chat,
 email or a ticket.
+
+**Sign the bay PC out again; never leave it signed in.** While the bay PC is signed in to Railway's
+tool, anyone at that PC can open the service's shell, read the service's variables (the database address
+with its password among them) and reach your other Railway projects. So:
+
+- do the tool's sign-in (it opens a browser) in a **private window**, and close that window once the
+  tool says you are signed in;
+- as soon as the key is in the `setx SIM_BAY_KEY` line of step 8, **sign the tool out** (`railway logout`)
+  and check that it says so (`railway whoami` should then say you are not signed in); both command names
+  are from Railway's docs, not seen;
+- never leave the bay PC signed in to Railway, or to GitHub (step 8).
+
+The other way is to make the key on your own computer and carry it to the bay PC by a way that keeps no
+copy (typed by hand from your screen, for example). **Recommended: the bay PC, with the sign-out**,
+because the key then never leaves the PC that uses it and is never retyped; the sign-out is the one step
+not to skip.
+
 
 ```
 npm run keys -- make <bay>
@@ -115,7 +152,11 @@ who runs GSPro. Nothing here has been run on a bay PC; the first time is yours.
 say `v22.12` or a later number), and a copy of this repository in a folder of your choice (this page
 calls it `<the copy>`; `cd /d <the copy>` takes a Command Prompt there). The repository is private, so the
 copy comes either from `git clone` signed in as yourself, or from the repository's page, signed in, as a
-downloaded zip that you unpack. In `<the copy>`, once, and again after the copy is updated:
+downloaded zip that you unpack. Either way, sign in to GitHub in a **private window** and close it
+afterwards. `git clone` on Windows usually keeps your GitHub sign-in in the Windows Credential Manager:
+after the clone (and after each update), remove it there (Control Panel, Credential Manager, Windows
+Credentials, the entry whose name begins `git:` and names github.com), so the bay PC is not left signed
+in to GitHub. The zip download keeps nothing. In `<the copy>`, once, and again after the copy is updated:
 
 ```
 npm ci

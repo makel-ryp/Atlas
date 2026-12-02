@@ -38,7 +38,7 @@ With neither set, the hub above starts as it always did.
   answering `/healthz` with `200` and everything else with `503 busy`, and takes over when the first ends.
   A `200` to a post is sent only after its transaction is committed; if a commit fails, or its outcome is
   not known, or the connection that writes is lost, the server answers `503` and ends, and the platform
-  starts it again and it reads the truth back.
+  starts it again (on Railway, with the restart policy that `RAILWAY.md` step 3 names) and it reads the truth back.
 - **What grows, and what is limited.** Every post is kept for ever: the table of posts and the server's memory
   (one book per bay, read back in full at every start) grow with every post, and nothing trims them yet. A post
   may hold at most 16 MiB (the hub of one PC keeps its 32 MB): the bay program cuts a post at 200 records or 1 MiB
