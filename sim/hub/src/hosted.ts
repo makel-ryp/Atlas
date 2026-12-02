@@ -37,6 +37,21 @@ export const MAX_KEY_LOOKUPS = 4;
  * lookups never wait behind it. When it is full the answer is 503 busy at once.
  */
 export const MAX_UNKNOWN_LOOKUPS = 2;
+/**
+ * How often a copy that does not hold the writer lock tries again, in ms. One value, read by the server (the default of `lockRetryMs`) and by the tests and
+ * papers that add it to every bound of a dead writer's lock being let go: the second copy takes the lock at its next try, so every bound includes this.
+ */
+export const DEFAULT_LOCK_RETRY_MS = 2000;
+/**
+ * The most bytes of posts one page of the read-back at start may hold (the sum of the posts' `records` text), 32 MiB, and the most posts in a page, 200.
+ * The rule for every statement of the writer: it reads or writes a bounded amount, set so that at a stated slowest rate it ends well inside the
+ * statement's own deadline (statement_timeout, 5 s). The sum: the largest post the server takes is 16 MiB (HOSTED_MAX_BODY_BYTES), so a page is at
+ * least that (a lone post is always read, whatever the budget); 32 MiB at an assumed slowest 20 MB/s from the database to this process (a 160 Mbit/s
+ * link, about 25 times slower than the 490 MB/s measured on this PC's loopback) takes 1.7 s, which is a third of the 5 s with room for the database's own
+ * work. A page is never over the budget unless it is one post.
+ */
+export const READ_BACK_PAGE_BYTES = 32 * 1024 * 1024;
+export const READ_BACK_PAGE_POSTS = 200;
 
 export interface HostedOptions {
   /** The database address. Never printed. */
@@ -61,8 +76,10 @@ export interface HostedOptions {
   keepAliveTimeoutMs?: number;
   /** Default 30 seconds. */
   bodyTimeoutMs?: number;
-  /** How often a server without the writer lock tries again. Default 2000 ms. */
+  /** How often a server without the writer lock tries again. Default 2000 ms (DEFAULT_LOCK_RETRY_MS). */
   lockRetryMs?: number;
+  /** The most bytes of posts in one page of the read-back at start (a page always holds at least one post). Default 32 MiB (READ_BACK_PAGE_BYTES). */
+  readBackPageBytes?: number;
   /**
    * The deadlines: no wait on the database is without one. Defaults and the reasons are in sim/hub/README.md.
    * A whole post write, from BEGIN to COMMIT. Default 5000 ms (the bay program's shortest post limit is 10 s).
@@ -93,6 +110,8 @@ export interface HostedOptions {
     health?: () => Promise<void>;
     /** Runs inside every key lookup, before its query, told which lane the lookup took. A test holds lookups here to fill a cap. */
     keyLookup?: (lane: 'main' | 'small') => Promise<void>;
+    /** Told of every page of the read-back at start, before it is read: how many posts and how many bytes of posts it asks for. A test checks the bound. */
+    page?: (p: { posts: number; bytes: number }) => void;
   };
 }
 
@@ -116,7 +135,9 @@ export interface Hosted {
   /** The numbers this server runs with, for the report and the tests. */
   limits(): { maxBodyBytes: number; maxKeyLookups: number; healthEveryMs: number; headersTimeoutMs: number; requestTimeoutMs: number; keepAliveTimeoutMs: number };
   /** The deadlines this server runs with, in ms. */
-  deadlines(): { postDeadlineMs: number; queryDeadlineMs: number; pingEveryMs: number; pingDeadlineMs: number; lookupDeadlineMs: number; healthDeadlineMs: number; schemaDeadlineMs: number };
+  deadlines(): { postDeadlineMs: number; queryDeadlineMs: number; pingEveryMs: number; pingDeadlineMs: number; lookupDeadlineMs: number; healthDeadlineMs: number; schemaDeadlineMs: number; lockRetryMs: number };
+  /** The largest page of the read-back this server asks for: posts and bytes (a page of one post may be over the bytes). */
+  readBackPage(): { posts: number; bytes: number };
 }
 
 class BodyTooLarge extends Error {}
@@ -141,7 +162,6 @@ const STREAM_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const POST_RE = /^[1-9][0-9]{0,8}$/;
 const TOKEN_RE = /^Bearer +([A-Za-z0-9_-]{16,128})$/i;
 const ROUTE_RE = /^\/v1\/bays\/([^/]+)\/(shots|rounds)$/;
-const PAGE = 200;
 
 /** The four counts in one fixed order, so an answer is the same bytes whether it came from memory or from the database. */
 function inOrder(c: IngestCounts): IngestCounts {
@@ -181,7 +201,8 @@ export function createHosted(options: HostedOptions): Hosted {
   const requestTimeoutMs = options.requestTimeoutMs ?? 60_000;
   const keepAliveTimeoutMs = options.keepAliveTimeoutMs ?? 5000;
   const bodyTimeoutMs = options.bodyTimeoutMs ?? 30_000;
-  const retryMs = options.lockRetryMs ?? 2000;
+  const retryMs = options.lockRetryMs ?? DEFAULT_LOCK_RETRY_MS;
+  const pageBytes = options.readBackPageBytes ?? READ_BACK_PAGE_BYTES;
   const postMs = options.postDeadlineMs ?? 5000;
   const queryMs = options.queryDeadlineMs ?? 10_000;
   const pingMs = options.pingEveryMs ?? 3000;
@@ -461,8 +482,22 @@ export function createHosted(options: HostedOptions): Hosted {
     let after = '0';
     let posts = 0;
     for (;;) {
-      const r = await q(w, 'select seq, bay, stream, records from sim_posts where seq > $1::bigint order by seq limit $2', [after, PAGE], queryMs, 'reading the posts back');
-      if (r.rows.length === 0) break;
+      // A page is bounded by its bytes as well as its posts. First the sizes alone (octet_length of a stored text is read from its header: the text itself is not
+      // read), then the page's own statement, which reads only the posts that fit the budget: at least one, then as many as keep the sum within it.
+      const sizes = await q(w, 'select seq, octet_length(records) as n from sim_posts where seq > $1::bigint order by seq limit $2', [after, READ_BACK_PAGE_POSTS], queryMs, 'measuring the next page of posts');
+      if (sizes.rows.length === 0) break;
+      let upTo = '';
+      let count = 0;
+      let bytes = 0;
+      for (const s of sizes.rows as Array<{ seq: string; n: number }>) {
+        if (count > 0 && bytes + s.n > pageBytes) break;
+        bytes += s.n;
+        count++;
+        upTo = s.seq;
+      }
+      options.hooks?.page?.({ posts: count, bytes });
+      const r = await q(w, 'select seq, bay, stream, records from sim_posts where seq > $1::bigint and seq <= $2::bigint order by seq', [after, upTo], queryMs, 'reading the posts back');
+      if (r.rows.length !== count) throw new Error('the posts changed under the read-back');
       for (const row of r.rows as Array<{ seq: string; bay: string; stream: string; records: string }>) {
         const b = bayOf(row.bay);
         b.book.ingest(JSON.parse(row.records) as ShotRecord[]);
@@ -919,7 +954,8 @@ export function createHosted(options: HostedOptions): Hosted {
     lanes: () => ({ main: maxLookups, small: maxUnknown }),
     liveFingerprints: () => [...live],
     limits: () => ({ maxBodyBytes: limit, maxKeyLookups: maxLookups, healthEveryMs: healthMs, headersTimeoutMs, requestTimeoutMs, keepAliveTimeoutMs }),
-    deadlines: () => ({ postDeadlineMs: postMs, queryDeadlineMs: queryMs, pingEveryMs: pingMs, pingDeadlineMs, lookupDeadlineMs: lookupMs, healthDeadlineMs, schemaDeadlineMs: schemaMs }),
+    deadlines: () => ({ postDeadlineMs: postMs, queryDeadlineMs: queryMs, pingEveryMs: pingMs, pingDeadlineMs, lookupDeadlineMs: lookupMs, healthDeadlineMs, schemaDeadlineMs: schemaMs, lockRetryMs: retryMs }),
+    readBackPage: () => ({ posts: READ_BACK_PAGE_POSTS, bytes: pageBytes }),
     sessionAsked: () => sessionSettings(sessionLimits),
     state: () => state,
     activePosts: () => activePosts,
