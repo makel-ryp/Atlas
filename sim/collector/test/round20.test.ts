@@ -249,18 +249,223 @@ test('K10. sim:scores reads the same file when no key is in the environment, and
   assert.ok(!/SECRET/.test(bad.stderr + bad.stdout));
 });
 
-test('K11. the reader the bay program and sim:scores use only reads: it imports no writer, no program starter and no sender, and the writer is a separate file only the set-up command uses', () => {
-  const reader = readFileSync(join(HERE, '../../cli/bay-key-read.ts'), 'utf8');
-  const specs = [...reader.matchAll(/^\s*import\b[^'"]*?from\s+'([^']+)'/gm)].map((m) => m[1]);
-  assert.deepEqual(specs, ['node:fs', 'node:path', '../collector/src/outbox.js']);
+// ---- the pins on every file the bay program and sim:scores load outside sim/collector/src, and on the one writer (review 6, F2-r6 and F3-r6) ----
+//
+// The cure for F2-r6 (the lead's ruling, item 3): the pin that guards what the bay program may send with (round3 A13) reads sim/collector/src and sim/core/src. The key reader
+// lives outside them (sim/cli/bay-key-read.ts), as does sim:scores. So this test reads, with the compiler as A13 does and with A13's own list of what can send (http, https,
+// http2, net, tls, dgram, child_process, worker_threads, and a way to run text: eval, new Function, import( ), every file those two programs can load outside the two
+// folders A13 reads, and the files of the set-up command, each against its exact list of imports. A file the programs come to load that is on no list is a failure, so a
+// new file cannot slip in under no pin. The reader may not re-export or import anything that sends, and sim:scores may use only the global fetch (its own pin, R12, reads it).
+const SIM_DIR = join(HERE, '../..');
+const SENDERS = /^(node:)?(http|https|http2|net|tls|dgram|child_process|worker_threads)$/;
+
+interface FileFacts {
+  /** Every module a file imports, re-exports or requires, as written; a computed one is `<computed>`. */
+  specifiers: string[];
+  wholeModule: boolean;
+  /** Ways to run text as code. */
+  runsText: string[];
+}
+
+function factsOfFile(src: string): FileFacts {
+  const sf = ts.createSourceFile('file.ts', src, ts.ScriptTarget.Latest, true);
+  const out: FileFacts = { specifiers: [], wholeModule: false, runsText: [] };
+  const walk = (n: ts.Node): void => {
+    if (ts.isImportDeclaration(n)) {
+      out.specifiers.push((n.moduleSpecifier as ts.StringLiteral).text);
+      if (n.importClause?.namedBindings !== undefined && ts.isNamespaceImport(n.importClause.namedBindings)) out.wholeModule = true;
+    } else if (ts.isExportDeclaration(n) && n.moduleSpecifier !== undefined) {
+      out.specifiers.push((n.moduleSpecifier as ts.StringLiteral).text);
+      if (n.exportClause === undefined || ts.isNamespaceExport(n.exportClause)) out.wholeModule = true;
+    } else if (ts.isImportEqualsDeclaration(n) && ts.isExternalModuleReference(n.moduleReference)) {
+      out.specifiers.push(ts.isStringLiteralLike(n.moduleReference.expression) ? n.moduleReference.expression.text : '<computed>');
+      out.wholeModule = true;
+    } else if (ts.isCallExpression(n) && (n.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(n.expression) && n.expression.text === 'require'))) {
+      const a = n.arguments[0];
+      out.specifiers.push(a !== undefined && ts.isStringLiteralLike(a) ? a.text : '<computed>');
+      out.runsText.push(n.expression.kind === ts.SyntaxKind.ImportKeyword ? 'import(' : 'require(');
+    } else if (ts.isIdentifier(n) && n.text === 'eval' && !ts.isPropertyAccessExpression(n.parent)) {
+      out.runsText.push('eval');
+    } else if (ts.isNewExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === 'Function') {
+      out.runsText.push('new Function');
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(sf);
+  return out;
+}
+
+/** What is wrong with one file against its exact list of imports (and, unless `mayStart`, a file that imports a sender or runs text). Empty when nothing. */
+function importViolations(name: string, src: string, expected: readonly string[], mayStart: readonly string[] = []): string[] {
+  const f = factsOfFile(src);
+  const bad: string[] = [];
+  if (JSON.stringify(f.specifiers) !== JSON.stringify(expected)) bad.push(`${name} has other imports than it had: ${f.specifiers.join(' | ') || 'none'}`);
+  for (const x of f.specifiers) if (SENDERS.test(x) && !mayStart.includes(x)) bad.push(`${name} imports a module that can send: ${x}`);
+  if (f.wholeModule) bad.push(`${name} takes a whole module (import * as, export *, require)`);
+  for (const w of f.runsText) bad.push(`${name} uses a way to run text or load code: ${w}`);
+  return bad;
+}
+
+const CLI = (n: string): string => readFileSync(join(SIM_DIR, 'cli', n), 'utf8');
+const PINNED_FILES: Record<string, { imports: string[]; mayStart?: string[] }> = {
+  // read by the bay program and by sim:scores
+  'bay-key-read.ts': { imports: ['node:fs', 'node:path', '../collector/src/outbox.js'] },
+  'scores.ts': { imports: ['node:fs', 'node:url', '../collector/src/collector.js', '../cli/bay-key-read.js', '../core/src/index.js'] },
+  // the set-up command: loaded by neither program (the writer's second './bay-key-read.js' is its re-export line)
+  'bay-key-file.ts': { imports: ['node:crypto', 'node:fs', 'node:path', 'node:child_process', './bay-key-read.js', './bay-key-read.js'], mayStart: ['node:child_process'] },
+  'bay-key-run.ts': { imports: ['./bay-key-file.js'] },
+  'bay-key.ts': { imports: ['./bay-key-run.js'] },
+};
+
+/** The files a program loads: its own, and every relative import, followed. Paths are relative to sim/ with /. */
+function loadedBy(entry: string): string[] {
+  const seen = new Set<string>();
+  const visit = (rel: string): void => {
+    if (seen.has(rel)) return;
+    seen.add(rel);
+    const src = readFileSync(join(SIM_DIR, rel), 'utf8');
+    for (const x of factsOfFile(src).specifiers) {
+      if (!x.startsWith('.')) continue;
+      const target = join(dirname(rel), x.replace(/\.js$/, '.ts')).split('\\').join('/');
+      visit(target);
+    }
+  };
+  visit(entry);
+  return [...seen].sort();
+}
+
+test('K11. every file the bay program and sim:scores load outside sim/collector/src and sim/core/src is pinned: the reader imports exactly what it did, no sender, no re-export of one, no way to run text; the set-up command\'s files are pinned too, and the writer is a separate file only the set-up command uses', () => {
+  for (const [name, want] of Object.entries(PINNED_FILES)) {
+    assert.deepEqual(importViolations(`cli/${name}`, CLI(name), want.imports, want.mayStart), [], `cli/${name}`);
+  }
+  // the files the two programs load: nothing outside the two pinned folders and the five files above
+  for (const entry of ['collector/src/program.ts', 'cli/scores.ts']) {
+    const loaded = loadedBy(entry);
+    assert.ok(loaded.includes('cli/bay-key-read.ts'), `${entry} loads the reader`);
+    for (const f of loaded) {
+      const inFolder = f.startsWith('collector/src/') || f.startsWith('core/src/');
+      const name = f.startsWith('cli/') ? f.slice(4) : '';
+      assert.ok(inFolder || (name in PINNED_FILES), `${entry} loads ${f}, which is under no pin: add it to the pin on purpose, or take the import out`);
+      assert.equal(f.startsWith('cli/') && ['bay-key-file.ts', 'bay-key-run.ts', 'bay-key.ts'].includes(name), false, `${entry} loads the writer ${f}`);
+    }
+  }
+  // the reader only reads
+  const reader = CLI('bay-key-read.ts');
   assert.match(reader, /import \{ existsSync, readFileSync, statSync \} from 'node:fs';/);
   assert.equal(/\b(writeFile|appendFile|mkdir|rename|unlink|createWriteStream|openSync|child_process|node:net|node:http|fetch|\.write\()/.test(reader), false);
-  for (const user of ['../../collector/src/program.ts', '../../cli/scores.ts']) {
-    const src = readFileSync(join(HERE, user), 'utf8');
-    assert.equal(/bay-key-file/.test(src), false, `${user} does not import the writer`);
-  }
-  assert.match(readFileSync(join(HERE, '../../cli/bay-key-run.ts'), 'utf8'), /bay-key-file/);
+  assert.match(CLI('bay-key-run.ts'), /bay-key-file/);
+
+  // the guard bites: made-up edits (in memory) that each must be found. M11a is review 6's mutation of the reader.
+  const fileOf = (n: string, edit: (t: string) => string, want?: readonly string[]): string[] => {
+    const before = CLI(n);
+    const after = edit(before);
+    assert.notEqual(after, before, `the made-up edit of ${n} applies`);
+    return importViolations(`cli/${n}`, after, want ?? PINNED_FILES[n]!.imports, PINNED_FILES[n]!.mayStart);
+  };
+  const isFound = (name: string, found: string[]): void => assert.notDeepEqual(found, [], `the pin does not see: ${name}`);
+  isFound('M11a: the reader re-exports node:tls', fileOf('bay-key-read.ts', (t) => t + "\nexport { connect as rv6Connect } from 'node:tls';\n"));
+  isFound('the reader imports node:net', fileOf('bay-key-read.ts', (t) => "import { connect } from 'node:net';\n" + t + '\nvoid connect;\n'));
+  isFound('the reader imports node:https by a require', fileOf('bay-key-read.ts', (t) => t + "\nconst h = require('node:https');\nvoid h;\n"));
+  isFound('the reader has a computed import()', fileOf('bay-key-read.ts', (t) => t + '\nconst m = process.env.X ?? "x";\nvoid import(m);\n'));
+  isFound('the reader uses eval', fileOf('bay-key-read.ts', (t) => t + "\neval('1');\n"));
+  isFound('the reader imports a new local module', fileOf('bay-key-read.ts', (t) => "import { x } from './other.js';\n" + t + '\nvoid x;\n'));
+  isFound('sim:scores imports node:http', fileOf('scores.ts', (t) => "import { request } from 'node:http';\n" + t + '\nvoid request;\n'));
+  isFound('sim:scores re-exports node:dgram', fileOf('scores.ts', (t) => t + "\nexport * from 'node:dgram';\n"));
+  isFound('the writer imports node:net', fileOf('bay-key-file.ts', (t) => "import { connect } from 'node:net';\n" + t + '\nvoid connect;\n'));
+  isFound('the runner imports node:fs', fileOf('bay-key-run.ts', (t) => "import { writeFileSync } from 'node:fs';\n" + t + '\nvoid writeFileSync;\n'));
+  // and nothing is found in what stands
+  assert.deepEqual(importViolations('cli/bay-key-read.ts', reader, PINNED_FILES['bay-key-read.ts']!.imports), []);
 });
+
+test('K15. the key is written into exactly one file: the set-up command writes only its temporary name and renames it to the key file\'s path, and the key goes nowhere else', () => {
+  const src = CLI('bay-key-file.ts');
+  const sf = ts.createSourceFile('bay-key-file.ts', src, ts.ScriptTarget.Latest, true);
+  const problems = writePinProblems(src);
+  assert.deepEqual(problems, [], problems.join('; '));
+  // the set-up command's other two files do not touch the file system at all (K11 holds their imports), and no output line holds the key but through its fingerprint
+  assert.equal(factsOfFile(CLI('bay-key-run.ts')).specifiers.includes('node:fs'), false);
+  const run = ts.createSourceFile('bay-key-run.ts', CLI('bay-key-run.ts'), ts.ScriptTarget.Latest, true);
+  const users: string[] = [];
+  const walkRun = (n: ts.Node): void => {
+    if (ts.isIdentifier(n) && n.text === 'key' && !ts.isVariableDeclaration(n.parent)) {
+      const call = n.parent;
+      users.push(ts.isCallExpression(call) && ts.isIdentifier(call.expression) ? call.expression.text : `<${ts.SyntaxKind[call.kind]}>`);
+    }
+    ts.forEachChild(n, walkRun);
+  };
+  walkRun(run);
+  assert.deepEqual(users.sort(), ['checkValueOf', 'fingerprintOfKey', 'writeKeyFile'], 'the key text goes to the file writer and to the two hashes, and nowhere else');
+  void sf;
+
+  // the guard bites. M2b is review 6's mutation: the key also written to a file in the working folder.
+  const mutate = (name: string, from: string, to: string): void => {
+    assert.ok(src.includes(from), `the made-up edit applies: ${name}`);
+    assert.notDeepEqual(writePinProblems(src.replace(from, to)), [], `the pin does not see: ${name}`);
+  };
+  mutate('M2b: the key also written to a file in the working folder', 'renameSync(tmp, path);', "renameSync(tmp, path);\n    writeFileSync('rv6-leak.txt', key);");
+  mutate('the key also written to a second file beside the first', 'renameSync(tmp, path);', 'renameSync(tmp, path);\n    writeFileSync(`${path}.copy`, key);');
+  mutate('a second rename', 'renameSync(tmp, path);', 'renameSync(tmp, path);\n    renameSync(path, `${path}.old`);');
+  mutate('the key appended to a log', "import { existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';", "import { appendFileSync, existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';");
+  mutate('the key handed to a child program', "[file, '/inheritance:r',", "[file, key, '/inheritance:r',");
+  // a copy of the key file: with its own import the import list changes too, and the pin sees either alone
+  const withCopy = src.replace('unlinkSync, writeFileSync }', 'unlinkSync, writeFileSync, copyFileSync }').replace('renameSync(tmp, path);', 'renameSync(tmp, path);\n    copyFileSync(path, `${path}.bak`);');
+  assert.notEqual(withCopy, src);
+  assert.notDeepEqual(writePinProblems(withCopy), [], 'the pin does not see: a copy of the key file');
+  mutate('a copy of the key file whose import was left out', 'renameSync(tmp, path);', 'renameSync(tmp, path);\n    copyFileSync(path, `${path}.bak`);');
+});
+
+/** What is wrong with the set-up command's writer file against the one-file rule. Empty when nothing. */
+function writePinProblems(src: string): string[] {
+  const sf = ts.createSourceFile('bay-key-file.ts', src, ts.ScriptTarget.Latest, true);
+  const bad: string[] = [];
+  const fsImport = sf.statements.find((st): st is ts.ImportDeclaration => ts.isImportDeclaration(st) && (st.moduleSpecifier as ts.StringLiteral).text === 'node:fs');
+  const names = fsImport?.importClause?.namedBindings !== undefined && ts.isNamedImports(fsImport.importClause.namedBindings) ? fsImport.importClause.namedBindings.elements.map((e) => e.name.text).sort() : [];
+  if (JSON.stringify(names) !== JSON.stringify(['existsSync', 'mkdirSync', 'renameSync', 'unlinkSync', 'writeFileSync'])) bad.push(`it imports other file functions than it had: ${names.join(', ')}`);
+  const calls = (name: string): ts.CallExpression[] => {
+    const found: ts.CallExpression[] = [];
+    const walk = (n: ts.Node): void => {
+      if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === name) found.push(n);
+      ts.forEachChild(n, walk);
+    };
+    walk(sf);
+    return found;
+  };
+  // no other way to put bytes in a file, named by any spelling of the call (also one whose import was left out)
+  const otherWrite = /^(copyFile|copyFileSync|cp|cpSync|appendFile|appendFileSync|writeFile|write|writeSync|writev|writevSync|createWriteStream|open|openSync|symlink|symlinkSync|link|linkSync|truncate|truncateSync|rename|ftruncate|ftruncateSync|fsync|fdatasync)$/;
+  const walkCalls = (n: ts.Node): void => {
+    if (ts.isCallExpression(n)) {
+      const callee = ts.isIdentifier(n.expression) ? n.expression.text : ts.isPropertyAccessExpression(n.expression) ? n.expression.name.text : '';
+      if (otherWrite.test(callee)) bad.push(`a call of ${callee}`);
+    }
+    ts.forEachChild(n, walkCalls);
+  };
+  walkCalls(sf);
+  const writes = calls('writeFileSync');
+  if (writes.length !== 2) bad.push(`writeFileSync is called ${writes.length} times, not 2 (the empty file, then the key)`);
+  for (const w of writes) if (w.arguments[0]?.getText(sf) !== 'tmp') bad.push(`a write whose file is ${w.arguments[0]?.getText(sf)}, not tmp`);
+  const keyWrites = writes.filter((w) => w.arguments.slice(1).some((a) => /\bkey\b/.test(a.getText(sf))));
+  if (keyWrites.length !== 1) bad.push(`${keyWrites.length} writes hold the key, not 1`);
+  const renames = calls('renameSync');
+  if (renames.length !== 1 || renames[0]!.arguments.map((a) => a.getText(sf)).join(',') !== 'tmp,path') bad.push('the one rename is not (tmp, path)');
+  // the key text is used in writeKeyFile only in that one write; no other call takes it
+  let keyUses = 0;
+  const walkKey = (n: ts.Node): void => {
+    if (ts.isFunctionDeclaration(n) && n.name?.text === 'writeKeyFile') {
+      const inner = (m: ts.Node): void => {
+        if (ts.isIdentifier(m) && m.text === 'key') keyUses++;
+        ts.forEachChild(m, inner);
+      };
+      inner(n);
+    }
+    ts.forEachChild(n, walkKey);
+  };
+  walkKey(sf);
+  if (keyUses !== 2) bad.push(`the name key is used ${keyUses} times in writeKeyFile, not 2 (its parameter and the one write)`);
+  const spawns = calls('spawnSync');
+  for (const c of spawns) if (!/^systemTool\('(whoami|icacls)\.exe'\)$/.test(c.arguments[0]?.getText(sf) ?? '')) bad.push('a child program other than whoami or icacls');
+  if (/\bkey\b/.test(spawns.map((c) => c.getText(sf)).join('\n'))) bad.push('a child program is handed the key');
+  return bad;
+}
 
 // ---- round 6, sitting C: every program on the bay PC reads the key only from the key file, and each refuses SIM_BAY_KEY with the same line ----
 
