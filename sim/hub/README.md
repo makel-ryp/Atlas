@@ -107,13 +107,12 @@ With neither set, the hub above starts as it always did.
   - **The key command** (`npm run keys`) has 15 s to connect, 10 s for each statement and 60 s in all; past one it
     prints one line (`the database did not answer ...`) and exits 1. It never prints the address.
   - **Limits: a commit over the deadline.** On a database that is slow but healthy, a commit that takes more than
-    5 seconds, or an idle ping that takes more than 5 seconds to answer, or a page of the read-back that takes more than 5 seconds, ends the server and the bay program sends the post again, so repeated slow commits look, to the operator,
+    5 seconds, or an idle ping that takes more than 5 seconds to answer, ends the server and the bay program sends the post again, so repeated slow commits look, to the operator,
     like a service that restarts in a loop: the deploy log shows `hosted server is ending: a commit failed or its outcome
     is not known (DEADLINE)` (or `the writer connection did not answer a ping (DEADLINE)`), then the start lines again
     and `hosted: ready, <n> posts read back for <m> bays`, with each start reading every post back, so each start takes longer as
     the posts grow. What the operator does: check the database service's load and size in Railway, give it more
-    resources or fewer concurrent writers, and if it is the read-back that is slow, that is the sign that "every
-    post is kept for ever" has reached its limit. The deadline is `postDeadlineMs` in `createHosted`.
+    resources or fewer concurrent writers. The deadline is `postDeadlineMs` in `createHosted`. A page of the read-back that cannot be read in time is not this case: it has its own line and its own loop, in the paragraph on the writer's session limits above (`could not read the posts back (57014)`).
 - **Two copies of the bay program on one GSPro file.** The hosted server's current stream for a bay is the stream of the last post it took. After two copies ran, each with its own data folder, the folder the server
   still accepts is the one that sent the last post it took; the other folder's next post is a `409` (`old_stream`). Against the hub on this PC nothing refuses either. The step is in the
   [collector README](../collector/README.md), "If something went wrong": stop both, keep both data folders, choose exactly one, restart that one on its own folder with no new stream, and set the other aside and never start it.

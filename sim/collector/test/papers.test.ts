@@ -473,6 +473,20 @@ test('P15. round 7: the papers give the database\'s own deadline for a running o
     assert.ok(paper.includes('reads `sim_keys`'), `${name}: confirmed by reading the table, not by a statement that did not throw`);
   }
   assert.ok(RF.includes('the next check withdraws it at its start'), 'RAILWAY.md: the step is the next check');
+  // sitting B, after the master's check: no slow-commit or slow-database sentence names the read-back page; a page has its own line (57014) and its own loop
+  const slowCommit: Array<[string, string]> = [
+    ['the hub README', HUBF.slice(HUBF.indexOf('**Limits: a commit over the deadline.**'), HUBF.indexOf('Two copies of the bay program on one GSPro file'))],
+    ['RAILWAY.md', RF.slice(RF.indexOf('A slow but healthy database is a named limit'), RF.indexOf('With **On Failure**'))],
+  ];
+  const POINTER = 'A page of the read-back that cannot be read in time is not this case: it has its own line';
+  for (const [name, text] of slowCommit) {
+    assert.ok(text.length > 300, `${name}: the slow-commit paragraph was found`);
+    assert.ok(text.includes(POINTER) && text.includes('could not read the posts back (57014)'), `${name}: it points to the read-back's own line`);
+    const at = text.indexOf(POINTER);
+    const without = text.slice(0, at) + text.slice(text.indexOf('.', text.indexOf('(57014)', at)) + 1); // the pointer sentence itself is allowed to name it
+    assert.equal(/read-back|page of the/.test(without), false, `${name}: no slow-commit sentence names the read-back page`);
+  }
+  assert.equal(/slow[^.]*read-back page|read-back page[^.]*slow commit/.test(APIF), false, 'API.md: no grouping either');
   // review 7, finding 5: an enrol whose answer was lost counts as enrolled, and cannot outrun the confirmation
   for (const [name, paper] of [['RAILWAY.md', RF], ['the hub README', HUBF], ['API.md', APIF]] as const) {
     assert.ok(paper.includes('An enrol whose answer was lost') && paper.includes('counts as enrolled') && paper.includes('is refused by the table and cannot leave a live key'), `${name}: the lost enrol`);
