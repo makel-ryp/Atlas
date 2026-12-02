@@ -194,7 +194,7 @@ test('H5. the writer session sets its own keepalives and its own timeouts, and t
       run = await startHosted(db, { ...quick, session: { idleSessionMs: 7000, idleInTransactionMs: 6000, keepaliveIdleS: 11, keepaliveIntervalS: 4, keepaliveCount: 5 } });
       // with nothing set, a server runs with the documented defaults
       const { createHosted } = await import('../hub/src/hosted.js');
-      const d = createHosted({ databaseUrl: 'postgres://unused' }).limits();
+      const d = createHosted({ databaseUrl: 'postgres://unused' }).deadlines();
       assert.deepEqual([d.postDeadlineMs, d.queryDeadlineMs, d.pingEveryMs, d.pingDeadlineMs, d.lookupDeadlineMs, d.healthDeadlineMs, d.schemaDeadlineMs], [5000, 10_000, 3000, 2000, 3000, 3000, 15_000]);
       const s = await run.hosted.writerSettings();
       assert.equal(s.tcp_keepalives_idle, '11');

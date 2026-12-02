@@ -112,7 +112,9 @@ export interface Hosted {
   /** The settings the writer's own session holds now, read from the database on that session. For the tests. */
   writerSettings(): Promise<Record<string, string>>;
   /** The numbers this server runs with, for the report and the tests. */
-  limits(): { maxBodyBytes: number; maxKeyLookups: number; healthEveryMs: number; headersTimeoutMs: number; requestTimeoutMs: number; keepAliveTimeoutMs: number; postDeadlineMs: number; queryDeadlineMs: number; pingEveryMs: number; pingDeadlineMs: number; lookupDeadlineMs: number; healthDeadlineMs: number; schemaDeadlineMs: number };
+  limits(): { maxBodyBytes: number; maxKeyLookups: number; healthEveryMs: number; headersTimeoutMs: number; requestTimeoutMs: number; keepAliveTimeoutMs: number };
+  /** The deadlines this server runs with, in ms. */
+  deadlines(): { postDeadlineMs: number; queryDeadlineMs: number; pingEveryMs: number; pingDeadlineMs: number; lookupDeadlineMs: number; healthDeadlineMs: number; schemaDeadlineMs: number };
 }
 
 class BodyTooLarge extends Error {}
@@ -879,7 +881,8 @@ export function createHosted(options: HostedOptions): Hosted {
     address: () => bound,
     lanes: () => ({ main: maxLookups, small: maxUnknown }),
     liveFingerprints: () => [...live],
-    limits: () => ({ maxBodyBytes: limit, maxKeyLookups: maxLookups, healthEveryMs: healthMs, headersTimeoutMs, requestTimeoutMs, keepAliveTimeoutMs, postDeadlineMs: postMs, queryDeadlineMs: queryMs, pingEveryMs: pingMs, pingDeadlineMs, lookupDeadlineMs: lookupMs, healthDeadlineMs, schemaDeadlineMs: schemaMs }),
+    limits: () => ({ maxBodyBytes: limit, maxKeyLookups: maxLookups, healthEveryMs: healthMs, headersTimeoutMs, requestTimeoutMs, keepAliveTimeoutMs }),
+    deadlines: () => ({ postDeadlineMs: postMs, queryDeadlineMs: queryMs, pingEveryMs: pingMs, pingDeadlineMs, lookupDeadlineMs: lookupMs, healthDeadlineMs, schemaDeadlineMs: schemaMs }),
     state: () => state,
     activePosts: () => activePosts,
     async writerSettings() {
