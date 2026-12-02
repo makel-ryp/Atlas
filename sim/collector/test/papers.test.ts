@@ -332,9 +332,9 @@ test('P13. round 6, sitting C: the papers say the let-go time for an idle, an id
     assert.ok(paper.includes('an idle, an idle-in-transaction and an active session'), `${name}: the time holds for all three`);
     assert.ok(/within\s(\*\*)?20 seconds/.test(paper), `${name} says 20 seconds`);
   }
-  assert.ok(HUBF.includes('`tcp_user_timeout` 15 s'), 'the hub README gives the value');
-  assert.ok(APIF.includes('`tcp_user_timeout` 15000 (ms)'), 'API.md gives the value');
-  assert.ok(RF.includes('`tcp_user_timeout` 15 s'), 'RAILWAY.md gives the value');
+  assert.ok(HUBF.includes('`tcp_user_timeout` 12 s'), 'the hub README gives the value (round 7 C: 12 s, moved from 15 s)');
+  assert.ok(APIF.includes('`tcp_user_timeout` 12000 (ms)'), 'API.md gives the value (round 7 C: 12000, moved from 15000)');
+  assert.ok(RF.includes('`tcp_user_timeout` 12 s'), 'RAILWAY.md gives the value (round 7 C: 12 s, moved from 15 s)');
   assert.ok(HUBF.includes('Linux') && HUBF.includes('reads it back as 0'), 'the hub README says what a Windows database does with it');
   // F4: /healthz, as the code answers
   assert.ok(APIF.includes('`503 { "error": "ending" }`') && APIF.includes('`503 { "error": "starting" }`'));
@@ -395,7 +395,9 @@ test('P14. round 6, sitting D: the zip comes from the branch forge-port (and how
   for (const [name, paper] of [['API.md', APIF], ['the hub README', HUBF]] as const) {
     assert.ok(paper.includes('25 s') || paper.includes('25 seconds'), `${name} still gives the figure`);
     assert.ok(paper.includes('a peer that stops answering altogether on a database where `tcp_user_timeout` does not act'), `${name}: which case the 25 seconds is`);
-    assert.ok(paper.includes('not a case outside the 20 seconds'), `${name}: it is not a case outside the 20 seconds`);
+    // round 7 C (a pin moved to the corrected sentence): for an IDLE session it is not outside the 20 seconds; for a session RECEIVING a statement it is (27 s)
+    assert.ok(paper.includes('for an idle session it is not a case outside the 20 seconds'), `${name}: for an idle session it is not outside the 20 seconds`);
+    assert.equal(paper.includes('and not a case outside the 20 seconds, because an idle session is ended at 12 s'), false, `${name}: the old sentence, untrue of a session that is receiving, is gone`);
   }
 });
 
@@ -424,7 +426,7 @@ test('P15. round 7: the papers give the database\'s own deadline for a running o
     assert.ok(paper.includes('a statement still running or waiting inside the database'), `${name}: the case the reviewer named`);
     assert.ok(paper.includes('within 20 seconds in every case below, each on a database that holds the limit that case rests on (the longest is 19)'), `${name}: the claim, conditional on the limit each case rests on, with the longest`);
     assert.equal(paper.includes('within 20 seconds in every case below (the longest is 19)'), false, `${name}: the unconditional claim is gone`);
-    assert.ok(paper.includes('the case of an answer nobody acknowledges (17 s) rests on `tcp_user_timeout`, which a Linux database holds and a Windows one does not') && paper.includes('has no bound of its own'), `${name}: the 17 s case is conditional on tcp_user_timeout`);
+    assert.ok(paper.includes('the case of an answer nobody acknowledges (19 s) rests on `tcp_user_timeout`, which a Linux database holds and a Windows one does not') && paper.includes('has no bound of its own'), `${name}: the 19 s case (round 7 C: was 17 s) is conditional on tcp_user_timeout`);
     // item 2: what was shown where, and what was not
     assert.ok(paper.includes('a Windows database') && paper.includes('tests H11 to H13, H15 and H16'), `${name}: what was shown on this PC's Windows database, and by which tests (H15: lock_timeout alone; H16: the longest case, outside a transaction)`);
     // item 1 (review 7): every writer statement reads or writes a bounded amount; the page bound, its sum, and what the deploy log shows if a page still cannot be read
@@ -440,10 +442,42 @@ test('P15. round 7: the papers give the database\'s own deadline for a running o
     assert.ok(paper.includes(`every ${sec(retry)} s`) || paper.includes(`every ${sec(retry)} seconds`), `${name}: the second copy's try interval, the one the server runs with`);
     assert.ok(paper.includes('was not run on Linux or on Railway'), `${name}: what was not shown`);
   }
-  // the sums, each the settings' arithmetic with the second copy's next try (every 2 s): 14, 12, 17, 17 and 19 seconds
-  const sums = [L.idleSessionMs, L.idleInTransactionMs, L.tcpUserTimeoutMs, L.statementMs + L.idleInTransactionMs, L.statementMs + L.idleSessionMs].map((ms) => sec(ms + retry));
-  assert.deepEqual(sums, [14, 12, 17, 17, 19]);
+  // the sums, each the settings' arithmetic with the second copy's next try (every 2 s), each counted from where its count starts (round 7 C): 14, 12, 19, 17, 19 and 17 seconds.
+  // The keepalive look at which Linux closes a silent, receiving connection under a user timeout: idle 10 s, then every 5 s: 15 s (12 s user timeout falls between the 10 and the 15 look).
+  const receivingMs = L.keepaliveIdleS * 1000 + L.keepaliveIntervalS * 1000;
+  assert.ok(L.tcpUserTimeoutMs > L.keepaliveIdleS * 1000 && L.tcpUserTimeoutMs <= receivingMs, 'the user timeout falls before the second keepalive look, so the receiving row is idle + interval');
+  const sums = [L.idleSessionMs, L.idleInTransactionMs, L.statementMs + L.tcpUserTimeoutMs, L.statementMs + L.idleInTransactionMs, L.statementMs + L.idleSessionMs, receivingMs].map((ms) => sec(ms + retry));
+  assert.deepEqual(sums, [14, 12, 19, 17, 19, 17]);
   for (const v of new Set(sums)) assert.ok(APIF.includes(`| ${v} s |`), `API.md's table gives ${v} s`);
+  const notHeldMs = (L.keepaliveIdleS + L.keepaliveCount * L.keepaliveIntervalS) * 1000;
+  assert.equal(sec(notHeldMs + retry), 27);
+  for (const [name, paper] of [['RAILWAY.md', RF], ['the hub README', HUBF], ['API.md', APIF]] as const) {
+    // item 1 (round 7 C): the answer nobody acknowledges counts the statement's own time before its first byte; tcp_user_timeout's clock starts only at the first unacknowledged byte
+    assert.ok(paper.includes(`${sec(L.statementMs)} + ${sec(L.tcpUserTimeoutMs)} + ${sec(retry)} = ${sec(L.statementMs + L.tcpUserTimeoutMs + retry)} s`), `${name}: the answer row is the statement's time + tcp_user_timeout + the retry`);
+    assert.ok(paper.includes("the statement's own time before its first byte"), `${name}: why the statement's time is counted`);
+    assert.ok(paper.includes('Each case is counted from where its count starts'), `${name}: the rule for the family`);
+    // item 2: the state the database RECEIVING a statement from a writer that vanished mid-send, its bound and where it rests; said to be reasoned, not run
+    assert.ok(paper.includes('a statement being received from a writer that vanished mid-send'), `${name}: the receiving state is a row`);
+    assert.ok(paper.includes(`${L.keepaliveIdleS} + ${L.keepaliveIntervalS} = ${sec(receivingMs)} s`) && paper.includes(`${sec(receivingMs)} + ${sec(retry)} = ${sec(receivingMs + retry)} s`), `${name}: its sum`);
+    assert.ok(paper.includes(`${L.keepaliveIdleS} + ${L.keepaliveCount} x ${L.keepaliveIntervalS} = ${sec(notHeldMs - 0)} s`) && paper.includes(`${sec(notHeldMs)} + ${sec(retry)} = 27 s`), `${name}: where tcp_user_timeout is not held`);
+    assert.ok(paper.includes('the claim does not cover that case on a database that does not hold `tcp_user_timeout`'), `${name}: the claim does not cover the not-held case`);
+    assert.ok(paper.includes('not idle') && paper.includes('holds a query cancel while it reads a message'), `${name}: why no idle limit and no statement_timeout ends it`);
+    assert.ok(paper.includes('reasoned from how Postgres and Linux behave, not from a run'), `${name}: reasoned, not run`);
+    assert.equal(paper.includes('and not a case outside the 20 seconds, because an idle session is ended at 12 s'), false, `${name}: the sentence untrue of a receiving session is gone`);
+    // item 5: small text
+    assert.equal(/\bThe other writer statements\b[^.]*have 10 seconds each/.test(paper) || paper.includes('settings) have 10 seconds each'), false, `${name}: the other writer statements do not "have 10 seconds each" beside the database's 5 s`);
+    assert.equal(paper.includes('`idle_session_timeout`, `statement_timeout` and `lock_timeout` need Postgres 14'), false, `${name}: statement_timeout and lock_timeout are older than Postgres 14`);
+  }
+  assert.ok(HUBF.includes('client deadline of 10 seconds each, and the database cuts any of them at 5 seconds'), 'the hub README: the 10 s is our own client deadline, the database cuts at 5 s');
+  assert.ok(RF.includes('`idle_session_timeout` needs Postgres 14 or later and is what sets the floor; `statement_timeout` and `lock_timeout` are older'), 'RAILWAY.md: the floor is idle_session_timeout');
+  assert.ok(RF.includes('`client_connection_check_interval` that is NOT held only loses the early notice: `statement_timeout` still ends the statement') && RF.includes('`tcp_user_timeout` that is NOT held leaves the case of an answer nobody acknowledges without a bound of its own'), 'RAILWAY.md step 5: which NOT held leaves a case unbounded, and which does not');
+  assert.equal(RF.includes('the case it covers has no bound from the database'), false, 'RAILWAY.md step 5: the untrue "no bound" for either limit is gone');
+  // item 3 (round 7 C): the handoff check times from the status change: the server itself prints nothing when it is stopped
+  const hh = RF.slice(RF.indexOf('**The handoff check'), RF.indexOf('## 8.'));
+  assert.ok(hh.includes('the server itself prints no line when it is stopped'), 'the server prints nothing when stopped');
+  assert.ok(hh.includes("the old deployment's status changed to stopped") && hh.includes('its last log line may be minutes old'), 'the anchor is the status change, and why not the last line');
+  assert.ok(hh.includes('a stop line of the hosting service\'s own was not seen'), 'a stop line of the host is not claimed');
+  assert.equal(hh.includes('(its last log line, or when its status changed)'), false, 'the last log line is no longer an anchor');
   assert.ok(APIF.includes('the aborted transaction') && HUBF.includes('the aborted transaction') && RF.includes('the aborted transaction'), 'the aborted-transaction tail is counted in the sum');
   // the optional setting: never a floor, never claimed to act where the database cannot hold it
   for (const [name, paper] of [['RAILWAY.md', RF], ['the hub README', HUBF], ['API.md', APIF]] as const) {
