@@ -406,3 +406,33 @@ test('H9. a pool connection dropped hard while a key lookup is in flight is a 50
     }
   });
 });
+
+test('H10. the session settings the server runs with, nothing set, are exactly the six numbers the papers give (and the writer session holds them)', { timeout: 120_000 }, async () => {
+  await withDatabase(async (db) => {
+    const c = await admin(db);
+    let run: Running | undefined;
+    try {
+      // no `session` option: this is the server as the service runs it (the helper hands in deadlines, never session settings)
+      run = await startHosted(db);
+      // what the server asks for (keepalives 10 s / 5 s / 3 probes, a transaction idle 10 s, a session idle 15 s, tcp_user_timeout 15 s): the papers' numbers, in words
+      assert.deepEqual(run.hosted.sessionAsked(), [
+        ['tcp_keepalives_idle', '10'],
+        ['tcp_keepalives_interval', '5'],
+        ['tcp_keepalives_count', '3'],
+        ['tcp_user_timeout', '15000'],
+        ['idle_in_transaction_session_timeout', '10000'],
+        ['idle_session_timeout', '15000'],
+      ]);
+      // and the writer's own session, asked of the database, holds them (tcp_user_timeout only where the database can hold it: a Windows one reads 0)
+      const s = await run.hosted.writerSettings();
+      const held = (await c.query("select set_config('tcp_user_timeout', '1000', false) as v")).rows[0]!.v === '1000';
+      await c.query('reset tcp_user_timeout');
+      assert.deepEqual(
+        [s.tcp_keepalives_idle, s.tcp_keepalives_interval, s.tcp_keepalives_count, s.idle_in_transaction_session_timeout, s.idle_session_timeout, s.tcp_user_timeout],
+        ['10', '5', '3', '10000', '15000', held ? '15000' : '0'],
+      );
+    } finally {
+      await ends(() => closeAll(run), () => c.end());
+    }
+  });
+});

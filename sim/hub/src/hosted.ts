@@ -111,6 +111,8 @@ export interface Hosted {
   activePosts(): number;
   /** The settings the writer's own session holds now, read from the database on that session. For the tests. */
   writerSettings(): Promise<Record<string, string>>;
+  /** The session settings (name and value) this server asks the database for on its writer session: what it really uses, defaults included. */
+  sessionAsked(): Array<[string, string]>;
   /** The numbers this server runs with, for the report and the tests. */
   limits(): { maxBodyBytes: number; maxKeyLookups: number; healthEveryMs: number; headersTimeoutMs: number; requestTimeoutMs: number; keepAliveTimeoutMs: number };
   /** The deadlines this server runs with, in ms. */
@@ -906,6 +908,7 @@ export function createHosted(options: HostedOptions): Hosted {
     liveFingerprints: () => [...live],
     limits: () => ({ maxBodyBytes: limit, maxKeyLookups: maxLookups, healthEveryMs: healthMs, headersTimeoutMs, requestTimeoutMs, keepAliveTimeoutMs }),
     deadlines: () => ({ postDeadlineMs: postMs, queryDeadlineMs: queryMs, pingEveryMs: pingMs, pingDeadlineMs, lookupDeadlineMs: lookupMs, healthDeadlineMs, schemaDeadlineMs: schemaMs }),
+    sessionAsked: () => sessionSettings(sessionLimits),
     state: () => state,
     activePosts: () => activePosts,
     async writerSettings() {
