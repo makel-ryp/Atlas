@@ -1,9 +1,9 @@
-// The key command: make, withdraw and list bay keys. It reads SIM_HUB_DATABASE_URL from the environment.
-// It prints a key once, when it is made, and never a fingerprint or the database address.
+// The key command: add (a bay PC's fingerprint), withdraw and list bay keys; make is kept for tests only. It reads SIM_HUB_DATABASE_URL from the environment.
+// A bay's key is made on the bay PC and only its fingerprint comes here (add). make prints a key once and is not for a bay. Nothing prints a whole fingerprint or the database address.
 import pg from 'pg';
-import { DeadlineError, destroyConnection, ensureSchema, KeysError, listKeys, makeKey, withdrawKey } from './hosted-db.js';
+import { addKey, DeadlineError, destroyConnection, ensureSchema, KeysError, listKeys, makeKey, withdrawKey } from './hosted-db.js';
 
-const USAGE = 'usage: npm run keys -- make <bay> | withdraw <bay> [<number>] | list';
+const USAGE = 'usage: npm run keys -- add <bay> <fingerprint> | withdraw <bay> [<number>] | list   (make <bay> is kept for tests and is not for a bay: it prints a secret)';
 
 function plain(e: unknown): string {
   const code = (e as NodeJS.ErrnoException | undefined)?.code;
@@ -55,6 +55,7 @@ async function runKeysInner(
   const [verb, bay, third] = argv;
   const ok =
     (verb === 'make' && argv.length === 2) ||
+    (verb === 'add' && argv.length === 3) ||
     (verb === 'withdraw' && (argv.length === 2 || argv.length === 3)) ||
     (verb === 'list' && argv.length === 1);
   if (!ok) {
@@ -85,10 +86,14 @@ async function runKeysInner(
       return 1;
     }
     await ensureSchema(c, { deadlineMs: d.queryMs, queryMs: d.queryMs });
-    if (verb === 'make') {
+    if (verb === 'add') {
+      const added = await addKey(c, bay as string, third as string, d.queryMs);
+      out(`key ${added.number} enrolled for bay ${bay}, check value ${added.check}.`);
+    } else if (verb === 'make') {
       const made = await makeKey(c, bay as string);
       out(`key ${made.number} made for bay ${bay}. It is shown once and cannot be shown again: keep it safe.`);
       out(made.key);
+      out('warning: this key is now in this screen and its scrollback. make is not the route for a bay: make the key on the bay PC with npm run sim:bay-key and enrol it here with add.');
     } else if (verb === 'withdraw') {
       const n = await withdrawKey(c, bay as string, number);
       out(`key ${n} of bay ${bay} is withdrawn; the server refuses it from its next request.`);
@@ -96,7 +101,7 @@ async function runKeysInner(
       const rows = await listKeys(c);
       if (rows.length === 0) out('no keys');
       for (const r of rows) {
-        out(`bay ${r.bay}  key ${r.number}  made ${r.made.toISOString()}  ${r.withdrawn === null ? 'live' : `withdrawn ${r.withdrawn.toISOString()}`}`);
+        out(`bay ${r.bay}  key ${r.number}  check ${r.check}  made ${r.made.toISOString()}  ${r.withdrawn === null ? 'live' : `withdrawn ${r.withdrawn.toISOString()}`}`);
       }
     }
     return 0;

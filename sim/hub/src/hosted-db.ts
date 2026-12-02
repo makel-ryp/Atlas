@@ -10,6 +10,20 @@ export const WRITER_LOCK_KEY = '4300113013';
 /** Taken only while the tables are being made, so two starters cannot race over `create table`. */
 const SCHEMA_LOCK_KEY = '4300113014';
 
+/** The bay name only the readiness check (npm run check) may hold a key for. Every hand route refuses it. */
+export const CHECK_BAY = 'zz-check';
+
+/** A full fingerprint: 64 hexadecimal characters (SHA-256). */
+export const FINGERPRINT_RE = /^[0-9a-fA-F]{64}$/;
+
+/**
+ * The first 8 hex characters of a fingerprint: the short check value. It is not a credential: it is 32 bits of a one-way hash of a
+ * 256-bit random key, so it neither opens the server nor helps guess the key.
+ */
+export function checkValueOfFingerprint(fingerprint: string): string {
+  return fingerprint.slice(0, 8).toLowerCase();
+}
+
 /** The server keeps only this: the SHA-256 of the key's text. A fingerprint sent as a key is a wrong key. */
 export function fingerprintOf(key: string): string {
   return createHash('sha256').update(key, 'utf8').digest('hex');
@@ -160,6 +174,7 @@ export async function applySessionLimits(c: pg.Client, l: SessionLimits, queryMs
 /** Makes a key for a bay and returns it. Nothing can print it again: only its fingerprint is kept. */
 export async function makeKey(c: pg.Client, bay: string): Promise<{ number: number; key: string }> {
   if (!BAY_RE.test(bay)) throw new KeysError('a bay name is 1 to 32 characters: lower-case letters, digits and hyphens');
+  if (bay === CHECK_BAY) throw new KeysError(RESERVED_LINE);
   // A key made here begins with a letter or a digit, so that it is plain to type. A key is made again until its first character is one (about one in thirty-two
   // is made again). Keys already made stay valid, whatever their first character; the server's check is unchanged.
   let key = randomBytes(32).toString('base64url');
@@ -174,6 +189,7 @@ export async function makeKey(c: pg.Client, bay: string): Promise<{ number: numb
  */
 export async function withdrawKey(c: pg.Client, bay: string, number?: number): Promise<number> {
   if (!BAY_RE.test(bay)) throw new KeysError('a bay name is 1 to 32 characters: lower-case letters, digits and hyphens');
+  if (bay === CHECK_BAY) throw new KeysError(RESERVED_LINE);
   const live = (await c.query('select id from sim_keys where bay = $1 and withdrawn is null order by id', [bay])).rows.map((r: { id: string }) => Number(r.id));
   let which: number;
   if (number === undefined) {
@@ -188,15 +204,50 @@ export async function withdrawKey(c: pg.Client, bay: string, number?: number): P
   return which;
 }
 
+const RESERVED_LINE = `the bay name ${CHECK_BAY} is reserved for the readiness check (npm run check): no key can be made, added or withdrawn for it by hand`;
+
+/**
+ * Enrols the fingerprint of a key the bay PC made (npm run sim:bay-key). Only a full fingerprint of the right shape; never one that is already
+ * enrolled (for any bay, withdrawn or not: a fingerprint is stored once); never the reserved name. The refusals hold no fingerprint.
+ */
+export async function addKey(c: pg.Client, bay: string, fingerprint: string, ms: number): Promise<{ number: number; check: string }> {
+  if (!BAY_RE.test(bay)) throw new KeysError('a bay name is 1 to 32 characters: lower-case letters, digits and hyphens');
+  if (bay === CHECK_BAY) throw new KeysError(RESERVED_LINE);
+  if (!FINGERPRINT_RE.test(fingerprint)) throw new KeysError('a fingerprint is exactly 64 hexadecimal characters: the FULL fingerprint that npm run sim:bay-key shows on the bay PC');
+  const fp = fingerprint.toLowerCase();
+  const dup = await q(c, 'select 1 from sim_keys where fingerprint = $1', [fp], ms, 'looking for the fingerprint');
+  if (dup.rows.length > 0) throw new KeysError('that fingerprint is already enrolled: nothing was changed');
+  try {
+    const r = await q(c, 'insert into sim_keys (bay, fingerprint) values ($1, $2) returning id', [bay, fp], ms, 'enrolling the key');
+    return { number: Number((r.rows[0] as { id: string }).id), check: checkValueOfFingerprint(fp) };
+  } catch (e) {
+    if ((e as { code?: unknown } | null)?.code === '23505') throw new KeysError('that fingerprint is already enrolled: nothing was changed');
+    throw e;
+  }
+}
+
+/** For the readiness check only: enrols a temporary key for the reserved bay. */
+export async function enrolCheckKey(c: pg.Client, fingerprint: string, ms: number): Promise<void> {
+  await q(c, 'insert into sim_keys (bay, fingerprint) values ($1, $2)', [CHECK_BAY, fingerprint], ms, 'enrolling the check key');
+}
+
+/** For the readiness check only: withdraws every live key of the reserved bay (its own, and any left by a check that died). Returns how many. */
+export async function withdrawCheckKeys(c: pg.Client, ms: number): Promise<number> {
+  const r = await q(c, 'update sim_keys set withdrawn = now() where bay = $1 and withdrawn is null', [CHECK_BAY], ms, 'withdrawing the check key');
+  return r.rowCount ?? 0;
+}
+
 export interface KeyRow {
   number: number;
   bay: string;
   made: Date;
   withdrawn: Date | null;
+  /** The first 8 characters of the fingerprint. */
+  check: string;
 }
 
-/** Bay names, key numbers and dates. Never a key and never a fingerprint. */
+/** Bay names, key numbers, dates and the short check value. Never a key and never a whole fingerprint. */
 export async function listKeys(c: pg.Client): Promise<KeyRow[]> {
-  const r = await c.query('select id, bay, made, withdrawn from sim_keys order by bay, id');
-  return r.rows.map((x: { id: string; bay: string; made: Date; withdrawn: Date | null }) => ({ number: Number(x.id), bay: x.bay, made: x.made, withdrawn: x.withdrawn }));
+  const r = await c.query('select id, bay, made, withdrawn, substr(fingerprint, 1, 8) as check from sim_keys order by bay, id');
+  return r.rows.map((x: { id: string; bay: string; made: Date; withdrawn: Date | null; check: string }) => ({ number: Number(x.id), bay: x.bay, made: x.made, withdrawn: x.withdrawn, check: x.check }));
 }
