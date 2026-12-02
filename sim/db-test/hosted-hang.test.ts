@@ -210,7 +210,7 @@ test('H5. the writer session sets its own keepalives and its own timeouts, and t
       assert.equal(s.client_connection_check_interval, '0');
       // F1-r6: the writer session also asks for tcp_user_timeout (Postgres 12 or later, under the floor), so that a session stuck SENDING to a dead writer is dropped.
       // It is a Linux setting: whether this database can hold it is asked of the database itself, and the test says plainly which it is.
-      assert.equal(DEFAULT_SESSION_LIMITS.tcpUserTimeoutMs, 15_000, 'the default is 15 s');
+      assert.equal(DEFAULT_SESSION_LIMITS.tcpUserTimeoutMs, 12_000, 'the default is 12 s (round 7 C: 5 s statement + 12 s + 2 s retry = 19 s)');
       assert.deepEqual(sessionSettings({ ...DEFAULT_SESSION_LIMITS, tcpUserTimeoutMs: 12_000 }).find(([n]) => n === 'tcp_user_timeout'), ['tcp_user_timeout', '12000'], 'the server asks for it');
       assert.equal((await c.query("select set_config('tcp_user_timeout', '0', false) as v")).rows[0]!.v, '0');
       const held = (await c.query("select set_config('tcp_user_timeout', '1000', false) as v")).rows[0]!.v === '1000';
@@ -278,8 +278,8 @@ function padded(bytes: number): string {
   return JSON.stringify(Array.from({ length: Math.ceil(bytes / unit) }, () => one[0]));
 }
 
-// the papers' numbers, not scaled ones: tcp_user_timeout 15 s, and a second copy holds the lock within 20 s
-const TCP_USER_MS = 15_000;
+// the papers' numbers, not scaled ones: tcp_user_timeout 12 s, and a second copy holds the lock within 20 s
+const TCP_USER_MS = 12_000;
 const LET_GO_LIMIT_MS = 20_000;
 
 test('H7. F1-r6, review 6 case B: a writer that dies while the database is SENDING it a read-back page larger than the socket buffers is let go within the stated time too (the release part is skipped where the database cannot hold tcp_user_timeout)', { timeout: 240_000 }, async (t) => {
@@ -425,13 +425,13 @@ test('H10. the session settings the server runs with, nothing set, are exactly t
     try {
       // `session: undefined`: this is the server as the service runs it (the helper hands in deadlines, and roomy statement and lock deadlines unless told not to)
       run = await startHosted(db, { session: undefined });
-      // what the server asks for (keepalives 10 s / 5 s / 3 probes, a transaction idle 10 s, a session idle 12 s, tcp_user_timeout 15 s, a statement 5 s, a lock wait 3 s,
+      // what the server asks for (keepalives 10 s / 5 s / 3 probes, a transaction idle 10 s, a session idle 12 s, tcp_user_timeout 12 s, a statement 5 s, a lock wait 3 s,
       // the connection check every 2 s): the papers' numbers, in words
       assert.deepEqual(run.hosted.sessionAsked(), [
         ['tcp_keepalives_idle', '10'],
         ['tcp_keepalives_interval', '5'],
         ['tcp_keepalives_count', '3'],
-        ['tcp_user_timeout', '15000'],
+        ['tcp_user_timeout', '12000'],
         ['idle_in_transaction_session_timeout', '10000'],
         ['idle_session_timeout', '12000'],
         ['statement_timeout', '5000'],
@@ -445,7 +445,7 @@ test('H10. the session settings the server runs with, nothing set, are exactly t
       const checkHeld = await holdsConnectionCheck(c);
       assert.deepEqual(
         [s.tcp_keepalives_idle, s.tcp_keepalives_interval, s.tcp_keepalives_count, s.idle_in_transaction_session_timeout, s.idle_session_timeout, s.statement_timeout, s.lock_timeout, s.tcp_user_timeout, s.client_connection_check_interval],
-        ['10', '5', '3', '10000', '12000', '5000', '3000', held ? '15000' : '0', checkHeld ? '2000' : '0'],
+        ['10', '5', '3', '10000', '12000', '5000', '3000', held ? '12000' : '0', checkHeld ? '2000' : '0'],
       );
       // a database that cannot hold client_connection_check_interval does not end the server (it is optional, never a floor); the deploy log says which limits are held
       assert.deepEqual(run.exits, []);

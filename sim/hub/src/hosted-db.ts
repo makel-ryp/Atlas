@@ -133,7 +133,7 @@ export async function ensureSchema(c: pg.Client, o: SchemaOptions = {}): Promise
 }
 
 export interface SessionLimits {
-  /** A session idle this long is ended by the database, and its advisory lock goes with it. Default 15 000 ms. */
+  /** A session idle this long is ended by the database, and its advisory lock goes with it. Default 12 000 ms. */
   idleSessionMs: number;
   /** A session idle inside a transaction this long is ended. Default 10 000 ms. */
   idleInTransactionMs: number;
@@ -143,7 +143,9 @@ export interface SessionLimits {
   keepaliveCount: number;
   /**
    * The database's own TCP user timeout for this session (Postgres 12 or later; Linux): a session whose sent bytes are not acknowledged for this long is closed.
-   * It is what lets go of a dead writer that was ACTIVE, blocked in sending it a large answer, to which neither idle timeout applies. Default 15 000 ms.
+   * It is what lets go of a dead writer that was ACTIVE, blocked in sending it a large answer, to which neither idle timeout applies. Default 12 000 ms.
+   * Its clock starts at the first unacknowledged byte, and the statement that produced the answer may have run up to `statementMs` before that byte, so that case
+   * is statementMs + this + the second copy's try: 5 + 12 + 2 = 19 s, inside the 20 s claim (15 s would give 22 s). A healthy peer acknowledges in milliseconds.
    * A database that cannot hold it (a Windows one) takes the setting and reads it back as 0.
    */
   tcpUserTimeoutMs: number;
@@ -173,7 +175,7 @@ export const DEFAULT_SESSION_LIMITS: SessionLimits = {
   keepaliveIdleS: 10,
   keepaliveIntervalS: 5,
   keepaliveCount: 3,
-  tcpUserTimeoutMs: 15_000,
+  tcpUserTimeoutMs: 12_000,
   statementMs: 5000,
   lockMs: 3000,
   connectionCheckMs: 2000,
