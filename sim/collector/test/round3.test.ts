@@ -5,10 +5,10 @@ import { syncBuiltinESMExports } from 'node:module';
 import ts from 'typescript';
 import { join } from 'node:path';
 import { createServer, type Server } from 'node:http';
-import { createCollector, defaultPost, checkHubUrl, statusLine, type Collector, type PostFn, type PostResult } from '../src/collector.js';
+import { createCollector, defaultPost, checkHubUrl, statusLine, type Collector, type PostFn, type PostMeta, type PostResult } from '../src/collector.js';
 import { createFiles, type Files } from '../src/files.js';
 import {
-  SRC, counted, hubs, overlapLog, OVERLAP_MESSAGE, reportOverlaps, standIns, tempDir, removeTemps, startHub, closeAll, rounds, assertKnownAnswer, rig, rigs, sumAnswers, spyFiles, standIn, synth, sleep, until, manualTimer, heldPost,
+  SRC, counted, hubs, overlapLog, OVERLAP_MESSAGE, reportOverlaps, standIns, tempDir, removeTemps, startHub, closeAll, rounds, assertKnownAnswer, rig, rigs, sumAnswers, spyFiles, standIn, synth, synthSmall, sleep, until, manualTimer, heldPost,
 } from './helpers.js';
 
 afterEach(async () => {
@@ -62,7 +62,7 @@ test('A1. 450 records, three batches, the timer\'s handler fired 60 times while 
   const held = heldPost();
   const c = r.make({ post: held.post, timer });
   try {
-    r.write(JSON.stringify(synth(450)));
+    r.write(JSON.stringify(synthSmall(450)));
     c.start();
     timer.fire();
     let fires = 1;
@@ -87,7 +87,10 @@ test('A1. 450 records, three batches, the timer\'s handler fired 60 times while 
     assert.equal(held.maxInflight, 1);
     assert.equal(c.status().sent, 450);
     assert.equal(c.status().pending, 0);
-    assert.deepEqual(JSON.parse(readFileSync(join(r.data, 'sent.json'), 'utf8')), { cursor: 450, sent: 450, refused: 0, gen: 1 });
+    const { stream, to, ...position } = JSON.parse(readFileSync(join(r.data, 'sent.json'), 'utf8')) as { stream: string; to: string };
+    assert.equal(typeof stream, 'string', 'the data folder has a stream');
+    assert.equal(typeof to, 'string', 'and the address it sends to (card 13, fix round 2, finding 7)');
+    assert.deepEqual(position, { cursor: 450, sent: 450, refused: 0, gen: 1, ack: 3, covers: 0 }); // the position and the counts as before; three posts acknowledged
   } finally {
     held.openUp();
     await c.stop();
@@ -120,7 +123,7 @@ test('A2. the same through defaultPost and a real socket: a hub that holds each 
   const timer = manualTimer();
   const c: Collector = createCollector({ gsproFile: r.gspro, dataDir: r.data, hubUrl: url, timer, post: counted(defaultPost) }); // its own defaultPost, counted
   try {
-    r.write(JSON.stringify(synth(450)));
+    r.write(JSON.stringify(synthSmall(450)));
     c.start();
     let fires = 0;
     const end = Date.now() + 8000;
@@ -299,7 +302,7 @@ test('A5. stop() called while a post is held and not awaited, then start() and t
   const held = heldPost();
   const c = r.make({ post: held.post, timer });
   try {
-    r.write(JSON.stringify(synth(450)));
+    r.write(JSON.stringify(synthSmall(450)));
     c.start();
     timer.fire();
     await until(() => held.calls.length === 1, 'the first post started');
@@ -415,7 +418,10 @@ test('A7. a new copy arrives while a post is held: the handler fired 45 times af
     assert.equal(new Set(held.calls.map((x) => x.ids.join(','))).size, held.calls.length, 'no batch was posted twice');
     assert.deepEqual(held.calls.flatMap((x) => x.ids), synth(70).map((x) => x.ShotID), 'in outbox order');
     assert.equal(c.status().sent, 70);
-    assert.deepEqual(JSON.parse(readFileSync(join(r.data, 'sent.json'), 'utf8')), { cursor: 70, sent: 70, refused: 0, gen: 2 });
+    const { stream, to, ...position } = JSON.parse(readFileSync(join(r.data, 'sent.json'), 'utf8')) as { stream: string; to: string };
+    assert.equal(typeof stream, 'string', 'the data folder has a stream');
+    assert.equal(typeof to, 'string', 'and the address it sends to (card 13, fix round 2, finding 7)');
+    assert.deepEqual(position, { cursor: 70, sent: 70, refused: 0, gen: 2, ack: 4, covers: 0 }); // the position and the counts as before; four posts acknowledged
   } finally {
     held.openUp();
     await c.stop();
@@ -478,14 +484,14 @@ test('A8. the same through defaultPost and a real socket: a new copy written dur
 });
 
 for (const failure of ['a refused connection', 'a 503'] as const) {
-  test(`A9. a new copy arrives while a post is failing (${failure}): the wait is kept, the handler sends nothing, then one post holds the old and the new records in outbox order, never two`, async () => {
+  test(`A9. a new copy arrives while a post is failing (${failure}): the wait is kept, the handler sends nothing, then the post that failed is sent again as it was (the server may have taken it) and the new records follow in the next post, in outbox order, never two`, async () => {
     const r = rig(NO_HUB, false);
     const timer = manualTimer();
     const held = heldPost();
     let started = 0;
     let unanswered = 0;
     let maxUnanswered = 0;
-    const post = async (url: string, body: string): Promise<PostResult> => {
+    const post = async (url: string, body: string, meta?: PostMeta): Promise<PostResult> => {
       const n = ++started;
       unanswered++;
       maxUnanswered = Math.max(maxUnanswered, unanswered);
@@ -495,7 +501,7 @@ for (const failure of ['a refused connection', 'a 503'] as const) {
           if (failure === 'a refused connection') throw new Error('refused');
           return { status: 503, body: { error: 'busy' } };
         }
-        return await held.post(url, body);
+        return await held.post(url, body, meta);
       } finally {
         unanswered--;
       }
@@ -522,7 +528,8 @@ for (const failure of ['a refused connection', 'a 503'] as const) {
       r.advance(1);
       timer.fire();
       await until(() => held.calls.length === 1, 'the post after the wait');
-      assert.deepEqual(held.calls[0]!.ids, synth(30).map((x) => x.ShotID), 'one post, the old and the new records in outbox order');
+      assert.deepEqual(held.calls[0]!.ids, synth(10).map((x) => x.ShotID), 'the post that failed, as it was: the server may have taken it, and the same body goes under the same number');
+      assert.equal(held.calls[0]!.meta!.number, 1);
       // and a third copy during that post, then the answer
       r.write(JSON.stringify(synth(50)));
       await fireMany(timer, 40);
@@ -531,8 +538,14 @@ for (const failure of ['a refused connection', 'a 503'] as const) {
       await fireMany(timer, 45);
       assert.equal(started, 3, `${OVERLAP}, or a batch was posted twice: ${started} posts`);
       assert.equal(maxUnanswered, 1, `${OVERLAP}: ${maxUnanswered} unanswered at once`);
-      assert.deepEqual(held.calls[1]!.ids, synth(50).slice(30).map((x) => x.ShotID));
+      assert.deepEqual(held.calls[1]!.ids, synth(30).slice(10).map((x) => x.ShotID), 'the records that arrived while the first post failed follow, under the next number');
+      assert.equal(held.calls[1]!.meta!.number, 2);
       held.calls[1]!.release();
+      await fireMany(timer, 45); // the third copy is read by the next pass
+      await until(() => held.calls.length === 3, 'the records of the third copy');
+      assert.deepEqual(held.calls[2]!.ids, synth(50).slice(30).map((x) => x.ShotID));
+      assert.equal(held.calls[2]!.meta!.number, 3);
+      held.calls[2]!.release();
       await until(() => c.status().pending === 0, 'all sent');
       assert.equal(c.status().sent, 50);
     } finally {
@@ -551,7 +564,7 @@ for (const refusal of [400, 413] as const) {
     const held = heldPost();
     const c = r.make({ post: held.post, timer });
     try {
-      r.write(JSON.stringify(synth(250)));
+      r.write(JSON.stringify(synthSmall(250)));
       c.start();
       timer.fire();
       await until(() => held.calls.length === 1, 'the first post started');
@@ -1287,7 +1300,7 @@ function startScriptViolations(script: string | undefined): string[] {
 
 /** The files the bay program's side is made of: the exact names, in each of the two folders. A new file, a file of another kind (.js, .mts, .cts, .json, anything) and a removed one are each a finding that names the file. */
 const EXPECTED_FILES = {
-  collector: ['collector.ts', 'files.ts', 'main.ts', 'outbox.ts', 'program.ts'],
+  collector: ['collector.ts', 'files.ts', 'folder-lock.ts', 'main.ts', 'outbox.ts', 'program.ts'],
   core: ['book.ts', 'command.ts', 'format.ts', 'index.ts', 'parse.ts', 'recording.ts', 'text.ts'],
 };
 
@@ -1343,7 +1356,7 @@ function pinViolations(files: Record<string, string>): string[] {
   }
   const handed = countOf(/\bdefaultPost\b/g, col);
   if (handed !== 2) bad.push(`defaultPost is used ${handed} times in collector.ts, not 2 (its definition and the one statement that picks the post)`);
-  if (!/post = options\.post \?\? oneAtATime\(defaultPost\);/.test(col)) bad.push(`the statement that picks the program's post in collector.ts is not the pinned one (the pinned text is EXPECTED_LINKS.pickPost in this test: ${EXPECTED_LINKS.pickPost}). The program's own sender must stay behind oneAtATime; if it does, update EXPECTED_LINKS.pickPost and this check in the same commit; if it does not, put it back behind oneAtATime`);
+  if (!/post = options\.post \?\? oneAtATime\(\(u, b, m\) => defaultPost\(u, b, m, key\)\);/.test(col)) bad.push(`the statement that picks the program's post in collector.ts is not the pinned one (the pinned text is EXPECTED_LINKS.pickPost in this test: ${EXPECTED_LINKS.pickPost}). The program's own sender must stay behind oneAtATime; if it does, update EXPECTED_LINKS.pickPost and this check in the same commit; if it does not, put it back behind oneAtATime`);
   for (const [name, text] of Object.entries(files)) {
     if (name === 'collector.ts') continue;
     const code = scanSource(text, true);
@@ -1499,7 +1512,9 @@ const EXPECTED_SIDE = {
   "processMembers": [
     "env",
     "exit",
-    "on"
+    "kill",
+    "on",
+    "pid"
   ],
   "metaMembers": [
     "url"
@@ -1517,11 +1532,17 @@ const EXPECTED_IMPORTS: Record<string, string[]> = {
     "import { appendFileSync, closeSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync, writeSync } from 'node:fs';",
     "import { join } from 'node:path';"
   ],
+  "folder-lock.ts": [
+    "import { closeSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs';",
+    "import { randomBytes } from 'node:crypto';",
+    "import { join } from 'node:path';",
+    "import { CollectorError } from './outbox.js';"
+  ],
   "main.ts": [
     "import { startProgram } from './program.js';"
   ],
   "outbox.ts": [
-    "import { createHash } from 'node:crypto';",
+    "import { createHash, randomBytes } from 'node:crypto';",
     "import type { ShotRecord } from '../../core/src/index.js';",
     "import type { Files } from './files.js';"
   ],
@@ -1529,19 +1550,21 @@ const EXPECTED_IMPORTS: Record<string, string[]> = {
     "import { homedir } from 'node:os';",
     "import { dirname, join } from 'node:path';",
     "import { fileURLToPath } from 'node:url';",
-    "import { CollectorError, createCollector, statusLine, type Collector, type CollectorOptions } from './collector.js';"
+    "import { CollectorError, createCollector, statusLine, type Collector, type CollectorOptions } from './collector.js';",
+    "import { takeFolderLock, type FolderLock } from './folder-lock.js';",
+    "import { keyFilePath, readKeyFile } from '../../cli/bay-key-read.js';"
   ]
 };
 
 const EXPECTED_LINKS = {
-  "gateBody": "let busy = false; return async (url, body) => { if (busy) throw new Error('a post is already out; this one was not sent'); busy = true; try { return await send(url, body); } finally { busy = false; } };",
-  "pickPost": "const post = options.post ?? oneAtATime(defaultPost);",
+  "gateBody": "let busy = false; return async (url, body, meta) => { if (busy) throw new Error('a post is already out; this one was not sent'); busy = true; try { return await send(url, body, meta); } finally { busy = false; } };",
+  "pickPost": "const post = options.post ?? oneAtATime((u, b, m) => defaultPost(u, b, m, key));",
   "tick": "if (running) return running; running = pass().finally(() => { running = undefined; }); return running;",
-  "postStatement": "res = await post(`${base}/v0/shots`, JSON.stringify({ records: batch }));",
+  "postStatement": "res = await post(`${base}${shotsPath}`, JSON.stringify({ records: batch }), meta);",
   "passCallsFlush": "const sendOk = await flushStage();",
-  "fetchStatement": "const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, redirect: 'manual', signal: AbortSignal.timeout(POST_TIMEOUT_MS), });",
+  "fetchStatement": "const res = await fetch(url, { method: 'POST', headers, body, redirect: 'manual', signal: AbortSignal.timeout(postTimeoutMs(Buffer.byteLength(body))), });",
   "timerStatement": "handle = timer.setInterval(() => { tick().catch((e: unknown) => { if (e instanceof CollectorError) options.onError?.(e); }); }, pollMs);",
-  "startProgramBody": "const gsproFile = env.SIM_GSPRO_FILE || defaultGsproFile(env); const hubUrl = env.SIM_HUB_URL || 'http://127.0.0.1:5077'; const dataDir = env.SIM_COLLECTOR_DATA || join(dirname(fileURLToPath(import.meta.url)), '..', '.data'); let announced = false; try { const collector = createCollector({ gsproFile, dataDir, hubUrl, onStatus: (s) => { if (announced) io.log(statusLine(s)); }, onEvent: (e) => { if (e === 'not-found') io.log(watchingLine(gsproFile)); else io.log('sim collector: one unfinished line at the end of the outbox was dropped'); }, onError: (e) => { io.error(`sim collector stopped: ${e.message}`); io.exit(1); }, ...overrides, }); collector.start(); announced = true; io.log('sim collector started: reads the GSPro round file, never writes it, sends to this PC only'); io.log(watchingLine(gsproFile)); io.log(statusLine(collector.status())); return collector; } catch (e) { if (e instanceof CollectorError) { io.error(`sim collector did not start: ${e.message}`); } else { const code = (e as { code?: unknown } | null)?.code; const name = e instanceof Error ? e.name : 'Error'; io.error(`sim collector did not start: ${name}${typeof code === 'string' ? ` ${code}` : ''}`); } io.exit(1); return undefined; }",
+  "startProgramBody": "const gsproFile = env.SIM_GSPRO_FILE || defaultGsproFile(env); const hubUrl = env.SIM_HUB_URL || 'http://127.0.0.1:5077'; const dataDir = env.SIM_COLLECTOR_DATA || join(dirname(fileURLToPath(import.meta.url)), '..', '.data'); const bay = env.SIM_BAY; let bayKey: string | undefined; let announced = false; let lock: FolderLock | undefined; try { bayKey = resolveBayKey(env, overrides); const collector = createCollector({ gsproFile, dataDir, hubUrl, bay, bayKey, onStatus: (s) => { if (announced) io.log(statusLine(s)); }, onEvent: (e) => { if (e === 'not-found') io.log(watchingLine(gsproFile)); else if (e === 'folder-refused') io.log(FOLDER_REFUSED_LINE); else io.log('sim collector: one unfinished line at the end of the outbox was dropped'); }, onError: (e) => { lock?.release(); io.error(`sim collector stopped: ${e.message}`); io.exit(1); }, ...overrides, }); lock = takeFolderLock(overrides.dataDir ?? dataDir, (line) => io.log(line)); collector.start(); announced = true; io.log(bayKey?.trim() ? `sim collector started: reads the GSPro round file, never writes it, sends to the server as bay ${bay}` : 'sim collector started: reads the GSPro round file, never writes it, sends to this PC only'); io.log(watchingLine(gsproFile)); io.log(statusLine(collector.status())); return { ...collector, stop: async () => { await collector.stop(); lock?.release(); } }; } catch (e) { lock?.release(); if (e instanceof CollectorError) { io.error(`sim collector did not start: ${e.message}`); } else { const code = (e as { code?: unknown } | null)?.code; const name = e instanceof Error ? e.name : 'Error'; io.error(`sim collector did not start: ${name}${typeof code === 'string' ? ` ${code}` : ''}`); } io.exit(1); return undefined; }",
   "mainTs": "import { startProgram } from './program.js'; const collector = startProgram(process.env, { log: (l) => console.log(l), error: (l) => console.error(l), exit: (n) => process.exit(n), }); if (collector) { for (const sig of ['SIGINT', 'SIGTERM'] as const) { process.on(sig, () => void collector.stop().then(() => process.exit(0))); } }"
 };
 
@@ -1757,11 +1780,11 @@ function pinChecks(): void {
     assert.ok(tree[name]!.includes(from), `a made-up edit of this pin no longer applies because its anchor line changed (${name}: ${from.slice(0, 60)}): update the anchor in the pin's table of edits, not the rule. If nothing in the named line changed, look for a difference the eye does not see (line endings, a tab) and do not edit the anchor to match it`);
     return { ...tree, [name]: tree[name]!.replace(from, () => to) };
   };
-  const POSTLINE = 'res = await post(`${base}/v0/shots`, JSON.stringify({ records: batch }));';
+  const POSTLINE = 'res = await post(`${base}${shotsPath}`, JSON.stringify({ records: batch }), meta);';
   const mustFind: Array<[string, Record<string, string>]> = [
     ['Q2: defaultPost sends a big body as two halves at once', edit('collector.ts', '  const res = await fetch(url, {', '  if (body.length > 1_000_000) {\n    const half = body.length >> 1;\n    void fetch(url, { method: "POST", body: body.slice(0, half) });\n  }\n  const res = await fetch(url, {')],
     ['Q3: a copy that cannot be taken retries by setTimeout(pass, 100)', edit('collector.ts', '      text = files.readCopy();\n    } catch {\n      copyProblem();', '      text = files.readCopy();\n    } catch {\n      setTimeout(pass, 100);\n      copyProblem();')],
-    ['Q5: Retry-After honoured by setTimeout(flushStage, s)', edit('collector.ts', '        backoff(res.retryAfterSec);\n        return true;', '        backoff(res.retryAfterSec);\n        setTimeout(flushStage, (res.retryAfterSec ?? 1) * 1000);\n        return true;')],
+    ['Q5: Retry-After honoured by setTimeout(flushStage, s)', edit('collector.ts', "        backoff(res.retryAfterSec, server === 'key-refused' || server === 'wrong-bay');\n        return true;", "        backoff(res.retryAfterSec, server === 'key-refused' || server === 'wrong-bay');\n        setTimeout(flushStage, (res.retryAfterSec ?? 1) * 1000);\n        return true;")],
     ['Q7: a backlog sends a batch ahead through const send = post', edit('collector.ts', '      let res: PostResult;\n', '      const send = post;\n      if (outbox.pending > 600) void send(`${base}/v0/shots`, "{}");\n      let res: PostResult;\n')],
     ['an alias: const p = post; p(...)', edit('collector.ts', '      let res: PostResult;\n', '      const p = post;\n      void p("u", "b");\n      let res: PostResult;\n')],
     ['post?.(', edit('collector.ts', POSTLINE, POSTLINE.replace('post(', 'post?.('))],
@@ -1778,13 +1801,15 @@ function pinChecks(): void {
     ['running cleared in stop()', edit('collector.ts', '      if (running) await running.catch(() => undefined);', '      running = undefined;\n      if (running) await running.catch(() => undefined);')],
     ['Y4: start() makes a second program with createCollector', edit('collector.ts', '      if (handle !== undefined) return;\n      ensureLoaded();\n      emit();', '      if (handle !== undefined) return;\n      ensureLoaded();\n      if (outbox.pending > 2000) void createCollector({ ...options }).tick().catch(() => undefined);\n      emit();')],
     ['Y6: outbox.ts imports the collector as a namespace and reaches defaultPost by a computed name', (() => {
-      const withImport = edit('outbox.ts', "import { createHash } from 'node:crypto';\n", "import { createHash } from 'node:crypto';\nimport * as core from './collector.js';\n");
+      const withImport = edit('outbox.ts', "import { createHash, randomBytes } from 'node:crypto';\n", "import { createHash, randomBytes } from 'node:crypto';\nimport * as core from './collector.js';\n");
       return { ...withImport, 'outbox.ts': withImport['outbox.ts']!.replace('  markSent(n: number): void {\n', () => "  markSent(n: number): void {\n    if (n === 137) void (core as any)['default' + 'Post']('http://127.0.0.1:5077/v0/shots', '{}').catch(() => undefined);\n") };
     })()],
     ['an honest new import: one more name from node:path in program.ts', edit('program.ts', "import { dirname, join } from 'node:path';", "import { basename, dirname, join } from 'node:path';")],
-    ['outbox.ts imports a name from collector.ts', edit('outbox.ts', "import { createHash } from 'node:crypto';\n", "import { createHash } from 'node:crypto';\nimport { checkHubUrl } from './collector.js';\n")],
+    ['outbox.ts imports a name from collector.ts', edit('outbox.ts', "import { createHash, randomBytes } from 'node:crypto';\n", "import { createHash, randomBytes } from 'node:crypto';\nimport { checkHubUrl } from './collector.js';\n")],
     ['a second call of startProgram', edit('program.ts', 'export function startProgram(', 'startProgram({}, { log() {}, error() {}, exit() {} });\nexport function startProgram(')],
-    ['the gate removed from the statement that picks the post', edit('collector.ts', 'options.post ?? oneAtATime(defaultPost)', 'options.post ?? defaultPost')],
+    ['the gate removed from the statement that picks the post', edit('collector.ts', 'options.post ?? oneAtATime((u, b, m) => defaultPost(u, b, m, key))', 'options.post ?? ((u, b, m) => defaultPost(u, b, m, key))')],
+    ['card 13: a second sender that holds the key, beside the gate', edit('collector.ts', '  const files = options.files ?? createFiles(', '  const direct = (u: string, b: string) => defaultPost(u, b, undefined, key);\n  const files = options.files ?? createFiles(')],
+    ['card 13: the keyed sender chosen without the gate, the program\'s own sender kept for the rest', edit('collector.ts', 'const post = options.post ?? oneAtATime((u, b, m) => defaultPost(u, b, m, key));', 'const post = key !== undefined ? (u: string, b: string, m?: PostMeta) => defaultPost(u, b, m, key) : (options.post ?? oneAtATime(defaultPost));')],
     ["the gate's flag never set", edit('collector.ts', '    busy = true;\n', '')],
     ['the flag cleared before the answer', edit('collector.ts', '    busy = true;\n    try {', '    busy = true;\n    busy = false;\n    try {')],
     ['a second use of defaultPost on a line with a regular expression holding //', edit('collector.ts', '  const now = options.now ?? Date.now;', '  const now = options.now ?? Date.now;\n  if (/^https?:\\/\\//.test(base)) void defaultPost(base, "");')],
@@ -1797,9 +1822,9 @@ function pinChecks(): void {
       return edit('program.ts', '      ...overrides,\n    });\n', '      ...overrides,\n    });\n    const collector = make();\n    if (!existsSync(gsproFile)) make().start();\n', t1);
     })()],
     ['a second statement on the line of an existing import', edit('program.ts', "import { homedir } from 'node:os';", "import { homedir } from 'node:os'; import { request } from 'undici';")],
-    ['S1: an escaped spelling of defaultPost, called for a batch of exactly 137', edit('collector.ts', '      const batch = outbox.batch(BATCH_RECORDS);\n', '      const batch = outbox.batch(BATCH_RECORDS);\n      if (batch.length === 137) void d\\u0065faultPost(`${base}/v0/shots`, JSON.stringify({ records: batch })).catch(() => undefined);\n')],
+    ['S1: an escaped spelling of defaultPost, called for a batch of exactly 137', edit('collector.ts', '      const batch = outbox.batch(BATCH_RECORDS, MAX_POST_BYTES);\n', '      const batch = outbox.batch(BATCH_RECORDS, MAX_POST_BYTES);\n      if (batch.length === 137) void d\\u0065faultPost(`${base}/v0/shots`, JSON.stringify({ records: batch })).catch(() => undefined);\n')],
     ['S2: an escaped spelling of fetch, a second request inside defaultPost', edit('collector.ts', "  const res = await fetch(url, {\n    method: 'POST',", "  if (body.length > 6_000_000) void f\\u0065tch(url, { method: 'POST', body: '{}', redirect: 'manual' }).catch(() => undefined);\n  const res = await fetch(url, {\n    method: 'POST',")],
-    ['an escaped spelling of oneAtATime in a second use', edit('collector.ts', '      const batch = outbox.batch(BATCH_RECORDS);\n', '      const batch = outbox.batch(BATCH_RECORDS);\n      void \\u006fneAtATime;\n')],
+    ['an escaped spelling of oneAtATime in a second use', edit('collector.ts', '      const batch = outbox.batch(BATCH_RECORDS, MAX_POST_BYTES);\n', '      const batch = outbox.batch(BATCH_RECORDS, MAX_POST_BYTES);\n      void \\u006fneAtATime;\n')],
     ['an escaped spelling of post as a bracket name', edit('collector.ts', '      let res: PostResult;\n', "      void (options as any)['po\\u0073t']('u', 'b');\n      let res: PostResult;\n")],
     ['an import of node:http', edit('program.ts', "import { homedir } from 'node:os';", "import { request } from 'node:http';\nimport { homedir } from 'node:os';")],
   ];
@@ -1811,7 +1836,7 @@ function pinChecks(): void {
   const mustNotFind: Array<[string, Record<string, string>]> = [
     ['a comment holding the words', { ...all, 'collector.ts': all['collector.ts'] + '\n// post( flushStage( pass( running defaultPost fetch setTimeout setInterval .then(\n/* post( fetch( */\n' }],
     ['a string holding post(', { ...all, 'collector.ts': all['collector.ts'] + "\nconst note = 'a post(...) and flushStage( in text' + \"pass( fetch\" + `post( ${'x'}`;\n" }],
-    ['a change to a message wording', edit('collector.ts', 'For now this program sends only to this PC.', 'For now this program talks only to this PC.')],
+    ['a change to a message wording', edit('collector.ts', 'Without a bay key this program sends only to this PC;', 'Without a bay key this program talks only to this PC;')],
     ['a new status word', edit('collector.ts', "export type ServerState = 'unknown' | 'up'", "export type ServerState = 'unknown' | 'paused' | 'up'")],
     ['a regular expression holding // on a line with nothing else of interest', { ...all, 'collector.ts': all['collector.ts'] + '\nconst notALink = /^https?:\\/\\//;\n' }],
     ['the same, with a comment after it on the same line holding defaultPost', { ...all, 'collector.ts': all['collector.ts'] + '\nconst notALinkEither = /^https?:\\/\\//; // defaultPost\n' }],
@@ -1835,7 +1860,7 @@ function pinChecks(): void {
   };
   const TOP = "import { types } from 'node:util';";
   const addTo = (tree: Record<string, string>, name: string, text: string): Record<string, string> => ({ ...tree, [name]: tree[name]! + text });
-  const BATCH = '      const batch = outbox.batch(BATCH_RECORDS);\n';
+  const BATCH = '      const batch = outbox.batch(BATCH_RECORDS, MAX_POST_BYTES);\n';
   const PARSE_ANCHOR = "  if (typeof text !== 'string') throw new UnknownLayoutError('round file text must be a string');";
   const TRIGGER = ' if (text.length > 5_000_000)';
   type Case = [string, Record<string, string>, Record<string, string>, string?];
@@ -1848,7 +1873,7 @@ function pinChecks(): void {
     own('uses process other than as process.<member>', side("V3: core parseRoundFile, process.getBuiltinModule('node:http')", all, inCore('parse.ts', PARSE_ANCHOR, `${PARSE_ANCHOR}\n ${TRIGGER} void (process as any).getBuiltinModule('node:http').request('http://127.0.0.1:5077/v0/shots', { method: 'POST' }).end();`))),
     own('has other imports than it had', side("V4: core imports createRequire and loads node:http", all, inCore('parse.ts', PARSE_ANCHOR, `${PARSE_ANCHOR}\n ${TRIGGER} void createRequire(import.meta.url)('node:http');`, inCore('parse.ts', TOP, `${TOP}\nimport { createRequire } from 'node:module';`)))),
     own('uses the global name `require`', side("require('node:http') in collector.ts", addTo(all, 'collector.ts', "\nfunction viaRequire(): void {\n  void require('node:http');\n}\n"))),
-    own('has other imports than it had', side('a new import of node:module in outbox.ts', edit('outbox.ts', "import { createHash } from 'node:crypto';\n", "import { createHash } from 'node:crypto';\nimport { createRequire } from 'node:module';\n"))),
+    own('has other imports than it had', side('a new import of node:module in outbox.ts', edit('outbox.ts', "import { createHash, randomBytes } from 'node:crypto';\n", "import { createHash, randomBytes } from 'node:crypto';\nimport { createRequire } from 'node:module';\n"))),
     own('uses the global name `WebSocket`', side('the global WebSocket used in collector.ts', addTo(all, 'collector.ts', "\nfunction viaSocket(): void {\n  void new WebSocket('ws://127.0.0.1:5077');\n}\n"))),
     own('uses the global name `navigator`', side('navigator.sendBeacon in the core library', all, addTo(coreTree, 'text.ts', "\nexport function beacon(): boolean {\n  return navigator.sendBeacon('http://127.0.0.1:5077', 'x');\n}\n"))),
     own('uses the global name `Worker`', side('new Worker(...) with Worker not imported, in collector.ts', addTo(all, 'collector.ts', "\nfunction viaWorker(): void {\n  void new Worker('x.js');\n}\n"))),

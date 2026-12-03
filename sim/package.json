@@ -1,0 +1,25 @@
+{
+  "name": "atlas-sim",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "start": "tsx hub/src/main.ts",
+    "test": "node run-tests.mjs",
+    "keys": "tsx hub/src/keys.ts",
+    "check": "tsx hub/src/check.ts",
+    "db-leftovers": "tsx db-test/leftovers-cli.ts"
+  },
+  "dependencies": {
+    "pg": "8.23.0",
+    "tsx": "4.23.12"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.1",
+    "@types/pg": "8.23.1",
+    "typescript": "5.6.3"
+  }
+}

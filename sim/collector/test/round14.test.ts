@@ -14,6 +14,11 @@ afterEach(closeAll);
 after(removeTemps);
 
 const rec = (id: string, state: string): ShotRecord => ({ ShotID: id, PlayerName: 'ZZTEST-A', State: state }) as unknown as ShotRecord;
+/** A clock the test moves: the outbox waits between failed cut-backs by it (1 s, 2 s, 4 s ... 30 s), so a test that wants the next try moves it past the longest wait. */
+function clock(): { now: () => number; later: () => void } {
+  let t = 5_000_000;
+  return { now: () => t, later: () => void (t += 31_000) };
+}
 const label = (r: ShotRecord): string => `${r.ShotID}:${(r as unknown as { State: string }).State}`;
 
 // ---- a Files that can be cut at the next write of a file ----
@@ -23,6 +28,10 @@ interface Arm {
   file: string;
   op: 'write' | 'append';
   variant: Variant;
+  /** How many matching writes go through before the cut: 1 makes the cut at the second write of the file (the mark after the count). */
+  skip?: number;
+  /** For the tally only: the write cut is the one that puts the count of the post on the disk (`prepare`). */
+  phase?: 'prepare';
 }
 interface Cutting extends Files {
   arm(a: Arm | undefined): void;
@@ -44,6 +53,10 @@ function cutting(inner: Files): Cutting {
   const fired: Arm[] = [];
   const hit = (name: string, op: Arm['op']): Arm | undefined => {
     if (armed === undefined || armed.file !== name || armed.op !== op) return undefined;
+    if ((armed.skip ?? 0) > 0) {
+      armed = { ...armed, skip: armed.skip! - 1 };
+      return undefined;
+    }
     const a = armed;
     armed = undefined;
     fired.push(a);
@@ -173,7 +186,10 @@ test('E1. the write of sent.json fails once inside a cleanup, the same object go
   assert.equal(b.sent, 3);
   assert.equal(b.refused, 0);
   const sentText = readFileSync(join(data, SENT_NAME), 'utf8');
-  assert.deepEqual(JSON.parse(sentText), { cursor: 3, sent: 3, refused: 0, gen: 1 }, 'sent.json carries the generation of the outbox, the position is the short lines');
+  const sentFields = JSON.parse(sentText) as Record<string, unknown>;
+  assert.match(String(sentFields.stream), /^[A-Za-z0-9_-]{8,64}$/, 'the folder has its stream (made before the outbox was first made)');
+  delete sentFields.stream;
+  assert.deepEqual(sentFields, { cursor: 3, sent: 3, refused: 0, gen: 1, ack: 0, covers: 0 }, 'sent.json carries the generation of the outbox, the position is the short lines');
   const outText = readFileSync(join(data, OUTBOX_NAME), 'utf8');
   const c = new Outbox(real);
   c.load();
@@ -446,6 +462,7 @@ function driveOne(seed: number, steps: number, tally: Tally): void {
   const latest = new Map<string, number>();
   let uncertain: ShotRecord[] = [];
   let doneCount = 0; // sent + refused, certainly
+  let ackModel = 0; // posts certainly acknowledged: the number on the disk is this, or one more when the one batch whose mark was cut took
   let nextShot = 1;
   let step = 0;
   const where = (): string => `seed ${seed}, step ${step}`;
@@ -495,9 +512,19 @@ function driveOne(seed: number, steps: number, tally: Tally): void {
         doneCount++;
       }
     }
+    // the number and the count on the disk (card 13, fix round 2, finding 10): the number is what the model says, or one more when the batch whose mark was cut took;
+    // a count on the disk covers exactly records that a post was prepared for, and a start sends exactly that many again, whatever the batch size asked for
+    const st = (fresh as unknown as { state: { ack: number; covers: number } }).state;
+    assert.ok(st.ack === ackModel || (st.ack === ackModel + 1 && uncertain.length > 0), `${where()} (${what}): the number on the disk is ${st.ack}, expected ${ackModel}${uncertain.length > 0 ? ' or one more' : ''}`);
+    if (st.covers > 0) {
+      assert.ok(st.covers <= waiting.length, `${where()} (${what}): the count on the disk is more than what waits`);
+      for (const w of waiting.slice(0, st.covers)) assert.ok(uncertain.some((u) => same(u, w)), `${where()} (${what}): the count on the disk covers a record no post was prepared for: ${label(w)}`);
+      assert.equal(fresh.batch(1 + pick(4)).length, st.covers, `${where()} (${what}): a post that is out is sent again with exactly its count`);
+    }
+    ackModel = st.ack;
     void resent;
     pending = waiting.filter((w) => pending.some((p) => same(p, w)) || uncertain.some((u) => same(u, w)));
-    uncertain = [];
+    uncertain = st.covers > 0 ? waiting.slice(0, st.covers) : []; // a count still on the disk after the start is still a post that may have reached the hub
     ob = fresh;
   };
 
@@ -510,12 +537,19 @@ function driveOne(seed: number, steps: number, tally: Tally): void {
   for (step = 1; step <= steps; step++) {
     const op: Op = (['queue', 'queue', 'queue', 'ack', 'ack', 'refuse', 'tidy', 'tidy'] as const)[pick(8)]!;
     const cutHere = rand() < 0.35;
+    // a cut of a write of sent.json in an ack or a refusal: at the write that puts the count of the post on the disk (`prepare`), or at the mark after it
+    const sentArm = (): Arm => {
+      const variant = (['before', 'temp', 'after'] as const)[pick(3)]!;
+      const st = (ob as unknown as { state: { covers: number; stream?: string } }).state;
+      const prepareWrites = st.covers === 0 || st.stream === undefined;
+      return prepareWrites && rand() < 0.5 ? { file: SENT_NAME, op: 'write', variant, phase: 'prepare' } : { file: SENT_NAME, op: 'write', variant, skip: prepareWrites ? 1 : 0 };
+    };
     const variants = (): Variant => (['before', 'temp', 'after', 'torn'] as const)[pick(4)]!;
     let arm: Arm | undefined;
     if (cutHere) {
       if (op === 'queue') arm = { file: OUTBOX_NAME, op: 'append', variant: (['before', 'torn', 'landed'] as const)[pick(3)]! };
-      else if (op === 'ack') arm = { file: SENT_NAME, op: 'write', variant: (['before', 'temp', 'after'] as const)[pick(3)]! };
-      else if (op === 'refuse') arm = rand() < 0.4 ? { file: REFUSED_NAME, op: 'append', variant: rand() < 0.5 ? 'before' : 'torn' } : { file: SENT_NAME, op: 'write', variant: (['before', 'temp', 'after'] as const)[pick(3)]! };
+      else if (op === 'ack') arm = sentArm();
+      else if (op === 'refuse') arm = rand() < 0.4 ? { file: REFUSED_NAME, op: 'append', variant: rand() < 0.5 ? 'before' : 'torn' } : sentArm();
       else arm = { file: rand() < 0.5 ? OUTBOX_NAME : SENT_NAME, op: 'write', variant: (['before', 'temp', 'after'] as const)[pick(3)]! };
       void variants;
     }
@@ -556,7 +590,9 @@ function driveOne(seed: number, steps: number, tally: Tally): void {
         batch = ob.batch(1 + pick(4));
         if (batch.length > 0) {
           uncertain = [...uncertain, ...batch.filter((b) => !uncertain.some((u) => same(u, b)))];
+          ob.prepare(batch.length); // the count goes to the disk before the post
           ob.markSent(batch.length);
+          ackModel++;
           uncertain = uncertain.filter((u) => !batch.some((b) => same(b, u)));
           markDone(batch);
         }
@@ -564,6 +600,7 @@ function driveOne(seed: number, steps: number, tally: Tally): void {
         batch = ob.batch(1 + pick(3));
         if (batch.length > 0) {
           uncertain = [...uncertain, ...batch.filter((b) => !uncertain.some((u) => same(u, b)))];
+          ob.prepare(batch.length);
           ob.markRefused(batch.length, 400, step);
           uncertain = uncertain.filter((u) => !batch.some((b) => same(b, u)));
           markDone(batch);
@@ -583,7 +620,7 @@ function driveOne(seed: number, steps: number, tally: Tally): void {
     if (threw) {
       const a = mem.fired[mem.fired.length - 1]!;
       assert.equal(mem.fired.length, firedBefore + 1);
-      const key = `${op}/${a.file}/${a.op}/${a.variant}${goOn ? '/goes-on' : ''}`;
+      const key = `${op}/${a.file}/${a.op}/${a.variant}${a.phase === 'prepare' ? '/prepare' : ''}${goOn ? '/goes-on' : ''}`;
       tally[key] = (tally[key] ?? 0) + 1;
       if (shrank && goOn && a.file === SENT_NAME) tally['tidy/shrinking-copy/sent-write-failed-and-goes-on'] = (tally['tidy/shrinking-copy/sent-write-failed-and-goes-on'] ?? 0) + 1;
       // an append that landed and was then cut by the process ending: its records are on the disk, were never acknowledged, and wait
@@ -616,6 +653,13 @@ test('C5. a seeded random drive of the outbox with a cut at a random write, endi
     'refuse/sent.json/write/before',
     'refuse/sent.json/write/temp',
     'refuse/sent.json/write/after',
+    // the cut is at the write of the count of the post (`prepare`), before the post
+    'ack/sent.json/write/before/prepare',
+    'ack/sent.json/write/temp/prepare',
+    'ack/sent.json/write/after/prepare',
+    'refuse/sent.json/write/before/prepare',
+    'refuse/sent.json/write/temp/prepare',
+    'refuse/sent.json/write/after/prepare',
     'tidy/outbox.jsonl/write/before',
     'tidy/outbox.jsonl/write/temp',
     'tidy/outbox.jsonl/write/after',
@@ -625,6 +669,8 @@ test('C5. a seeded random drive of the outbox with a cut at a random write, endi
     // the write fails and the same object goes on
     'queue/outbox.jsonl/append/before/goes-on',
     'ack/sent.json/write/before/goes-on',
+    'ack/sent.json/write/before/prepare/goes-on',
+    'refuse/sent.json/write/before/prepare/goes-on',
     'ack/sent.json/write/temp/goes-on',
     'refuse/refused.jsonl/append/before/goes-on',
     'refuse/sent.json/write/before/goes-on',
@@ -726,7 +772,10 @@ test('F2. a start whose own repair write fails: that load throws; the next load 
   c.load();
   assert.equal(c.pending, 0, 'the next load repairs and nothing acknowledged waits');
   assert.equal(c.sent, 5);
-  assert.deepEqual(JSON.parse(readFileSync(join(data, SENT_NAME), 'utf8')), { cursor: 3, sent: 5, refused: 0, gen: 1 });
+  const sentFields = JSON.parse(readFileSync(join(data, SENT_NAME), 'utf8')) as Record<string, unknown>;
+  assert.match(String(sentFields.stream), /^[A-Za-z0-9_-]{8,64}$/);
+  delete sentFields.stream;
+  assert.deepEqual(sentFields, { cursor: 3, sent: 5, refused: 0, gen: 1, ack: 0, covers: 0 });
 });
 
 function landedFiles(dir: string): { real: Files; cut: Cutting; text: () => string } {
@@ -778,17 +827,20 @@ test('G2. part of the text lands (half of the first line, no newline) and the ca
 test('G3. the cut-back fails too: the next queue appends nothing and throws; when the cut-back can succeed again, the one after appends once; at no point does the file hold a record twice', () => {
   const dir = tempDir();
   const { real, cut, text } = landedFiles(dir);
-  const a = new Outbox(cut);
+  const clk = clock();
+  const a = new Outbox(cut, undefined, clk.now);
   a.load();
   cut.arm({ file: OUTBOX_NAME, op: 'append', variant: 'landed' });
   cut.failCutBack = true;
   assert.throws(() => a.queue([rec('A', 'r1')]), /cut off here/);
   assert.equal(occurrences(text(), 'A'), 1, 'the landed copy is still there, once');
   const stuck = text();
+  clk.later(); // a failed cut-back waits before it is tried again (that wait is tested in round16.test.ts, C1)
   assert.throws(() => a.queue([rec('A', 'r1')]), /cut-back failed/, 'the next queue throws');
   assert.equal(text(), stuck, 'and appends nothing');
   assert.equal(a.pending, 0);
   cut.failCutBack = false;
+  clk.later();
   assert.equal(a.queue([rec('A', 'r1')]), 1, 'the one after cuts back and appends once');
   assert.equal(occurrences(text(), 'A'), 1, 'the file holds the record once');
   const b = new Outbox(real);
@@ -836,7 +888,8 @@ for (const how of ['landed', 'torn'] as const) {
   test(`H1. the append ${how === 'landed' ? 'lands (all of the text)' : 'lands in part (half of the first line)'} and throws, and the cut-back fails with ENOENT while the object has counted bytes: the next queue appends nothing until a cut-back succeeds; after it does the file is what the object counted plus the one new append, no record is in it twice, and a fresh Outbox loads it with nothing acknowledged waiting`, () => {
     const dir = tempDir();
     const { real, cut, text } = landedFiles(dir);
-    const a = new Outbox(cut);
+    const clk = clock();
+    const a = new Outbox(cut, undefined, clk.now);
     a.load();
     assert.equal(a.queue([rec('A', 'r1')]), 1);
     a.markSent(1);
@@ -846,9 +899,11 @@ for (const how of ['landed', 'torn'] as const) {
     cut.cutBackCode = 'ENOENT'; // the outbox is there, but the cut-back is told it is not (its temporary file gone before the rename, the folder not reachable for a moment)
     assert.throws(() => a.queue([rec('B', 'r1')]), /cut off here/);
     const stuck = text();
+    clk.later();
     assert.throws(() => a.queue([rec('B', 'r1')]), /cut-back failed/, 'the next queue does not append while the cut-back fails');
     assert.equal(text(), stuck, 'nothing was appended');
     cut.failCutBack = false;
+    clk.later();
     assert.equal(a.queue([rec('B', 'r1')]), 1);
     assert.equal(text(), counted + JSON.stringify({ record: rec('B', 'r1') }) + String.fromCharCode(10), 'the file is what the object had counted plus the one new append');
     assert.equal(occurrences(text(), 'B'), 1, 'no record is in the file twice');
@@ -873,13 +928,15 @@ test('H2. ENOENT with nothing counted (bytes 0) is still not an error: the first
 test('H3. load clears the memory of a failed cut-back: after a cut-back has failed, load is called on the same object; with keepPrefix still failing, the next queue appends at once and does not try a cut-back first', () => {
   const dir = tempDir();
   const { text, cut } = landedFiles(dir);
-  const a = new Outbox(cut);
+  const clk = clock();
+  const a = new Outbox(cut, undefined, clk.now);
   a.load();
   assert.equal(a.queue([rec('A', 'r1')]), 1);
   a.markSent(1);
   cut.arm({ file: OUTBOX_NAME, op: 'append', variant: 'landed' });
   cut.failCutBack = true;
   assert.throws(() => a.queue([rec('B', 'r1')]), /cut off here/);
+  clk.later();
   assert.throws(() => a.queue([rec('C', 'r1')]), /cut-back failed/, 'the flag is set: a cut-back is tried first and fails');
   a.load(); // the file is read as it is (B landed and waits)
   assert.equal(a.queue([rec('C', 'r1')]), 1, 'after a load the next queue appends at once, with keepPrefix still failing');
@@ -889,7 +946,8 @@ test('H3. load clears the memory of a failed cut-back: after a cut-back has fail
 test('H4. the cut-back fails with ENOENT before anything has been acknowledged (the position is 0, bytes is more than 0): two shots queued and none acknowledged, then a third whose append lands and throws: the next queue appends nothing until a cut-back succeeds, and no record is in the file twice', () => {
   const dir = tempDir();
   const { real, cut, text } = landedFiles(dir);
-  const a = new Outbox(cut);
+  const clk = clock();
+  const a = new Outbox(cut, undefined, clk.now);
   a.load();
   assert.equal(a.queue([rec('S1', 'r1'), rec('S2', 'r1')]), 2);
   const counted = text();
@@ -898,9 +956,11 @@ test('H4. the cut-back fails with ENOENT before anything has been acknowledged (
   cut.cutBackCode = 'ENOENT';
   assert.throws(() => a.queue([rec('S3', 'r1')]), /cut off here/);
   const stuck = text();
+  clk.later();
   assert.throws(() => a.queue([rec('S3', 'r1')]), /cut-back failed/, 'the next queue does not append while the cut-back fails');
   assert.equal(text(), stuck, 'nothing was appended');
   cut.failCutBack = false;
+  clk.later();
   assert.equal(a.queue([rec('S3', 'r1')]), 1);
   assert.equal(text(), counted + JSON.stringify({ record: rec('S3', 'r1') }) + String.fromCharCode(10), 'the file is what the object had counted plus the one new append');
   for (const id of ['S1', 'S2', 'S3']) assert.equal(occurrences(text(), id), 1, `${id} is in the file once`);

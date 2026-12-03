@@ -6,7 +6,7 @@ import { createCollector, defaultPost, statusLine, type PostResult } from '../sr
 import { createFiles } from '../src/files.js';
 import { defaultGsproFile, startProgram } from '../src/program.js';
 import {
-  SRC, copies, tempDir, removeTemps, startHub, closeAll, rounds, assertKnownAnswer, rig, rigs, runCopies, sumAnswers, outboxLines, spyFiles, standIn, synth,
+  SRC, copies, tempDir, removeTemps, startHub, closeAll, rounds, assertKnownAnswer, rig, rigs, runCopies, sumAnswers, outboxLines, spyFiles, standIn, synth, synthSmall,
 } from './helpers.js';
 import { readdirSync } from 'node:fs';
 
@@ -326,15 +326,15 @@ test('R6g. a collector with a small piece size starts from a full outbox, queues
 
 // ---- F: the status says why ----
 
-test('R7. 403, 415, 503 (with and without Retry-After) and 500: the status word, the wait, and nothing lost', async () => {
+test('R7. 404, 415, 503 (with and without Retry-After) and 500: the status word, the wait, and nothing lost', async () => {
   const rows: Array<[number, number | undefined, string, number]> = [
-    [403, undefined, 'refusing-403', 1000],
+    [404, undefined, 'refusing-404', 1000],
     [415, undefined, 'refusing-415', 1000],
     [500, undefined, 'refusing-500', 1000],
     [503, undefined, 'busy', 1000],
     [503, 20, 'busy', 20_000],
     [503, 120, 'busy', 30_000],
-    [403, 7, 'refusing-403', 7_000],
+    [404, 7, 'refusing-404', 7_000],
     [500, 3, 'refusing-500', 3_000],
   ];
   for (const [status, retryAfterSec, word, wait] of rows) {
@@ -408,6 +408,7 @@ test('R8a. a cut-short last outbox line is dropped and one fixed line says so', 
   const data = join(dir, 'data');
   mkdirSync(data);
   const rec = JSON.stringify({ record: copies[2]!.records[0] });
+  writeFileSync(join(data, 'sent.json'), '{"cursor":0,"sent":0,"refused":0}'); // an outbox is never without its record of what was sent (card 13, part 4)
   writeFileSync(join(data, 'outbox.jsonl'), rec + '\n' + rec.slice(0, 40));
   const out: string[] = [];
   const c = startProgram(
@@ -535,7 +536,7 @@ test('I2. more than one batch waiting (450 records after a hub outage): all sent
   await first.hub.close();
   const r = rig(first.url);
   const c = r.make();
-  r.write(JSON.stringify(synth(450)));
+  r.write(JSON.stringify(synthSmall(450)));
   r.advance(31_000);
   await c.tick();
   assert.equal(c.status().pending, 450);

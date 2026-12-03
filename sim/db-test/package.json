@@ -1,0 +1,14 @@
+{
+  "name": "atlas-sim-db-test",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Test-only: a Postgres for the database tests. Never installed for the server.",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "dependencies": {
+    "embedded-postgres": "18.7.0-beta.19",
+    "pg": "8.23.1"
+  }
+}

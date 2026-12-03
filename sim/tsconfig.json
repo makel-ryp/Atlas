@@ -1,6 +1,6 @@
 {
   "include": ["**/*.ts"],
-  "exclude": ["fixtures"],
+  "exclude": ["fixtures", "node_modules", "**/node_modules"],
   "compilerOptions": {
     "noEmit": true,
     "strict": true,

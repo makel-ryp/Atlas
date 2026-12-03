@@ -10,9 +10,17 @@ export interface PostResult {
   body?: unknown;
   /** The Retry-After header, when it is a whole number of seconds. */
   retryAfterSec?: number;
+  /** True when the answer was longer than the sender reads (see MAX_ANSWER_BYTES): nothing of it was kept. */
+  tooBig?: boolean;
 }
 
-export type PostFn = (url: string, body: string) => Promise<PostResult>;
+/** The stream of the data folder and the number of this post in it: sent as the headers Sim-Stream and Sim-Post. */
+export interface PostMeta {
+  stream: string;
+  number: number;
+}
+
+export type PostFn = (url: string, body: string, meta?: PostMeta) => Promise<PostResult>;
 
 export interface Timer {
   setInterval(fn: () => void, ms: number): ReturnType<typeof setInterval>;
@@ -24,11 +32,15 @@ export interface CollectorOptions {
   gsproFile: string;
   /** The collector's own folder: the copy, the outbox, the record of what was sent, the refused file. */
   dataDir: string;
-  /** Must be http://127.0.0.1:<port> or http://localhost:<port>. */
+  /** Without a key: http://127.0.0.1:<port> or http://localhost:<port>. With a key: https://<address> (or those two, for a test on this PC). */
   hubUrl: string;
+  /** The bay's name. Needed with a key, refused without one. */
+  bay?: string;
+  /** The bay's key. Held by the program's own sender only: never printed, never written to the data folder, never sent to any address but the checked one. */
+  bayKey?: string;
   /** For tests. Default: the real file module for the two paths above. */
   files?: Files;
-  /** For tests. Default: fetch with a 10 second timeout, behind a gate that refuses a second post while one is unanswered. A post handed in is not gated; the program's own sender is. */
+  /** For tests. Default: fetch with a 10 second timeout, behind a gate that refuses a second post while one is unanswered. A post handed in is not gated and never sees the key; the program's own sender is gated and holds the key. */
   post?: PostFn;
   /** For tests. Default Date.now. */
   now?: () => number;
@@ -40,7 +52,7 @@ export interface CollectorOptions {
   onStatus?: (status: Status) => void;
   /** Called when a timer pass hits a problem with the collector's own files (message is plain). */
   onError?: (error: CollectorError) => void;
-  /** Called for the two events worth a line of their own. Carries nothing from the file. */
+  /** Called for the events worth a line of their own. Carries nothing from the file. A caller must not call `tick()` from it. */
   onEvent?: (event: CollectorEvent) => void;
   /** The outbox is tidied to short lines when nothing waits and it is larger than this. Default 1 MB. */
   tidyOverBytes?: number;
@@ -48,12 +60,18 @@ export interface CollectorOptions {
   pieceBytes?: number;
 }
 
-/** not-found: the round file has not been seen for 30 seconds. dropped-line: a cut-short last outbox line was dropped at start. */
-export type CollectorEvent = 'not-found' | 'dropped-line';
+/** not-found: the round file has not been seen for 30 seconds. dropped-line: a cut-short last outbox line was dropped at start. folder-refused: the server answered 409, once: nothing more is sent until the program is restarted. */
+export type CollectorEvent = 'not-found' | 'dropped-line' | 'folder-refused';
 
 export type FileState = 'starting' | 'waiting' | 'not-found' | 'ok' | 'retrying' | 'broken' | 'layout_unknown';
-/** up: answered well. down: no answer. redirect: a 3xx (never followed). unexpected: a 200 that is not the hub's counts. busy: 503. refusing-N: any other answer. */
-export type ServerState = 'unknown' | 'up' | 'down' | 'redirect' | 'unexpected' | 'busy' | `refusing-${number}`;
+/**
+ * up: answered well. down: no answer. redirect: a 3xx (never followed). unexpected: a 200 that is not the hub's counts, or an answer longer than the
+ * sender reads. busy: 503. key-refused: 401, the key is not accepted (the batch stays; it tries again at the longest wait). wrong-bay: 403, the key is
+ * for another bay (the same). folder-refused: 409, the server does not expect this data folder: nothing more is sent until the program is restarted.
+ * answer-pending: the program's own gate refused this send because an earlier one is still unanswered (nothing left this PC). hub-needs-restart: the PC hub answered
+ * 503 journal_unavailable, which means it takes no more shots until it is restarted. refusing-N: any other answer.
+ */
+export type ServerState = 'unknown' | 'up' | 'down' | 'redirect' | 'unexpected' | 'busy' | 'key-refused' | 'wrong-bay' | 'folder-refused' | 'answer-pending' | 'hub-needs-restart' | `refusing-${number}`;
 
 export interface Status {
   /** Copies of GSPro's file read and understood since start. */
@@ -68,7 +86,7 @@ export interface Status {
   file: FileState;
   /** error when the last pass could not write one of the collector's own files. */
   store: 'ok' | 'error';
-  /** The wait before the next try to reach the server, in ms; 0 when the last try worked. */
+  /** The wait before the next try to reach the server, in ms; 0 when the last try worked, and after a 409 (no more tries). */
   retryDelayMs: number;
 }
 
@@ -84,14 +102,41 @@ export const BROKEN_AFTER_MS = 10_000;
 export const MAX_RETRY_MS = 30_000;
 const FIRST_RETRY_MS = 1_000;
 const BATCH_RECORDS = 200;
-const POST_TIMEOUT_MS = 10_000;
+/**
+ * A post not yet out holds at most this many bytes of body, and always at least one record. The hosted server takes 16 MiB; a bay's uplink may be slow, and a
+ * body that cannot be sent inside its time limit is tried again for ever, so the cut keeps a post to a size a slow uplink can finish (see postTimeoutMs).
+ */
+export const MAX_POST_BYTES = 1024 * 1024;
+const POST_BASE_MS = 10_000;
+const POST_PER_64KIB_MS = 1_000;
+/** The hosted server ends a request at 60 seconds; a post is never given more than this. */
+const POST_MOST_MS = 55_000;
+
+/**
+ * How long one post may take, from the call that sends it (so it also covers the connection and, on https, the handshake) to the last byte of the answer: 10
+ * seconds plus 1 second for every whole 64 KiB of body (a part of 64 KiB is not counted), and never more than 55 seconds. A post of 1 MiB has 26 seconds, but one
+ * just under it has 25, and that is the worst case of a post up to the cut: its body alone needs 0.336 Mbit/s, so the papers say about 0.36 Mbit/s, with a margin for
+ * the headers, the connection and the answer. One record over 1 MiB goes alone with up to 55.
+ */
+export function postTimeoutMs(bodyBytes: number): number {
+  return Math.min(POST_MOST_MS, POST_BASE_MS + Math.floor(bodyBytes / (64 * 1024)) * POST_PER_64KIB_MS);
+}
+/** The most of an answer the sender reads. The hub's own answer is about 60 bytes. */
+export const MAX_ANSWER_BYTES = 64 * 1024;
+const BAY_RE = /^[a-z0-9-]{1,32}$/;
+const KEY_RE = /^[A-Za-z0-9_-]{16,128}$/;
+/** What the program's own gate throws when it refuses a send: the one failure of a send that is not the network's (see `oneAtATime`). */
+const GATE_MESSAGE = 'a post is already out; this one was not sent';
 export const NOT_FOUND_AFTER_MS = 30_000;
 const DEFAULT_TIDY_BYTES = 1_000_000;
 
-/** Checks the server address and returns it in one fixed form. Nothing but this PC is allowed in this card. */
-export function checkHubUrl(raw: string): string {
+const PC_MESSAGE = 'SIM_HUB_URL must be http://127.0.0.1:<port> or http://localhost:<port>. Without a bay key this program sends only to this PC; an https address needs SIM_BAY and the key file that npm run sim:bay-key makes.';
+const KEYED_MESSAGE = 'SIM_HUB_URL must be https://<address> (or, for a test on this PC, http://127.0.0.1:<port> or http://localhost:<port>). A key is never sent over plain http beyond this PC.';
+
+/** Checks the server address and returns it in one fixed form. With a key: https, or loopback http. Without one: loopback http only. */
+export function checkHubUrl(raw: string, keyed = false): string {
   const refuse = (): never => {
-    throw new CollectorError('SIM_HUB_URL must be http://127.0.0.1:<port> or http://localhost:<port>. For now this program sends only to this PC.');
+    throw new CollectorError(keyed ? KEYED_MESSAGE : PC_MESSAGE);
   };
   let u: URL | undefined;
   try {
@@ -99,39 +144,74 @@ export function checkHubUrl(raw: string): string {
   } catch {
     return refuse();
   }
-  if (
-    u.protocol !== 'http:' ||
-    (u.hostname !== '127.0.0.1' && u.hostname !== 'localhost') ||
-    u.port === '' ||
-    u.username !== '' ||
-    u.password !== '' ||
-    u.pathname !== '/' ||
-    u.search !== '' ||
-    u.hash !== ''
-  ) {
+  const loopback = u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost') && u.port !== '';
+  const secure = keyed && u.protocol === 'https:' && u.hostname !== '';
+  if (!(loopback || secure) || u.username !== '' || u.password !== '' || u.pathname !== '/' || u.search !== '' || u.hash !== '') {
     return refuse();
   }
-  return `http://${u.hostname}:${u.port}`;
+  return `${u.protocol}//${u.host}`;
 }
 
-export async function defaultPost(url: string, body: string): Promise<PostResult> {
+/** Checks the bay and the key together: with a key the bay's name is needed; a bay with no key is refused. Returns the key without the white space round it, or undefined for none. The messages never hold the key. */
+export function checkBay(bay: string | undefined, rawKey: string | undefined): string | undefined {
+  const key = rawKey === undefined || rawKey.trim() === '' ? undefined : rawKey.trim();
+  if (key === undefined) {
+    if (bay !== undefined && bay !== '') throw new CollectorError('SIM_BAY is set but there is no bay key. To send to a server, make the key file with npm run sim:bay-key; to send to a hub on this PC, leave SIM_BAY out.');
+    return undefined;
+  }
+  if (bay === undefined || !BAY_RE.test(bay)) throw new CollectorError("SIM_BAY must be the bay's name when there is a bay key: 1 to 32 lower-case letters, digits and hyphens.");
+  if (!KEY_RE.test(key)) throw new CollectorError('the bay key is not one this program can send: a key is 16 to 128 characters, letters, digits, - and _ only.');
+  return key;
+}
+
+export async function defaultPost(url: string, body: string, meta?: PostMeta, key?: string): Promise<PostResult> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (meta !== undefined) {
+    headers['Sim-Stream'] = meta.stream;
+    headers['Sim-Post'] = `${meta.number}`;
+  }
+  if (key !== undefined) headers.Authorization = `Bearer ${key}`;
   const res = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body,
-    // A redirect is never followed: the batch goes to the checked address and nowhere else.
+    // A redirect is never followed: the batch (and the key) go to the checked address and nowhere else.
     redirect: 'manual',
-    signal: AbortSignal.timeout(POST_TIMEOUT_MS),
+    signal: AbortSignal.timeout(postTimeoutMs(Buffer.byteLength(body))),
   });
   const ra = res.headers.get('retry-after');
-  const text = await res.text();
+  const read = await readLimited(res);
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    parsed = JSON.parse(read.text);
   } catch {
     parsed = undefined;
   }
-  return { status: res.status, body: parsed, retryAfterSec: ra !== null && /^\d+$/.test(ra) ? Number(ra) : undefined };
+  return { status: res.status, body: parsed, retryAfterSec: ra !== null && /^\d+$/.test(ra) ? Number(ra) : undefined, tooBig: read.tooBig ? true : undefined };
+}
+
+/** Reads an answer, at most MAX_ANSWER_BYTES of it. Over that, nothing is kept and the rest is not read. */
+async function readLimited(res: Response): Promise<{ text: string; tooBig: boolean }> {
+  const declared = res.headers.get('content-length');
+  if (declared !== null && /^\d+$/.test(declared) && Number(declared) > MAX_ANSWER_BYTES) {
+    void res.body?.cancel().catch(() => undefined);
+    return { text: '', tooBig: true };
+  }
+  if (res.body === null) return { text: '', tooBig: false };
+  const reader = res.body.getReader();
+  const parts: Buffer[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > MAX_ANSWER_BYTES) {
+      void reader.cancel().catch(() => undefined);
+      return { text: '', tooBig: true };
+    }
+    parts.push(Buffer.from(value));
+  }
+  return { text: Buffer.concat(parts).toString('utf8'), tooBig: false };
 }
 
 /**
@@ -141,15 +221,20 @@ export async function defaultPost(url: string, body: string): Promise<PostResult
  */
 export function oneAtATime(send: PostFn): PostFn {
   let busy = false;
-  return async (url, body) => {
+  return async (url, body, meta) => {
     if (busy) throw new Error('a post is already out; this one was not sent');
     busy = true;
     try {
-      return await send(url, body);
+      return await send(url, body, meta);
     } finally {
       busy = false;
     }
   };
+}
+
+/** True for the PC hub's own 503 that says its journal cannot be used until it is restarted. Any other 503 is the hub (or the server) being busy for a moment. */
+function isJournalUnavailable(body: unknown): boolean {
+  return body !== null && typeof body === 'object' && !Array.isArray(body) && (body as Record<string, unknown>).error === 'journal_unavailable';
 }
 
 /** True only for the hub's own answer: its four counts, whole numbers of zero or more, adding up to the batch. */
@@ -172,15 +257,19 @@ export function statusLine(s: Status): string {
 
 /** Builds the collector. It refuses a bad server address here, before any file is touched. */
 export function createCollector(options: CollectorOptions): Collector {
-  const base = checkHubUrl(options.hubUrl);
+  const key = checkBay(options.bay, options.bayKey);
+  const base = checkHubUrl(options.hubUrl, key !== undefined);
+  const shotsPath = key === undefined ? '/v0/shots' : `/v1/bays/${options.bay}/shots`;
   const files = options.files ?? createFiles(options.dataDir, options.gsproFile);
-  const post = options.post ?? oneAtATime(defaultPost);
+  const post = options.post ?? oneAtATime((u, b, m) => defaultPost(u, b, m, key));
   const now = options.now ?? Date.now;
   const timer: Timer = options.timer ?? { setInterval: (f, ms) => setInterval(f, ms), clearInterval: (h) => clearInterval(h) };
   const pollMs = options.pollMs ?? 500;
-  const outbox = new Outbox(files, options.pieceBytes ?? DEFAULT_PIECE_BYTES);
+  // The data folder belongs to this address and, with a key, this bay (the loopback name `localhost` and the address 127.0.0.1 are one address).
+  const outbox = new Outbox(files, options.pieceBytes ?? DEFAULT_PIECE_BYTES, now, { to: base.replace('//localhost:', '//127.0.0.1:'), bay: key === undefined ? undefined : options.bay });
   const tidyOver = options.tidyOverBytes ?? DEFAULT_TIDY_BYTES;
 
+  let halted = false;
   let loaded = false;
   let handle: ReturnType<typeof setInterval> | undefined;
   let running: Promise<void> | undefined;
@@ -218,11 +307,11 @@ export function createCollector(options: CollectorOptions): Collector {
     if (droppedLine) options.onEvent?.('dropped-line');
   }
 
-  function backoff(retryAfterSec?: number): void {
+  function backoff(retryAfterSec?: number, atLongest = false): void {
     failures++;
     const own = Math.min(MAX_RETRY_MS, FIRST_RETRY_MS * 2 ** (failures - 1));
-    // The server's own Retry-After is honoured, never beyond the ceiling.
-    retryDelayMs = Math.min(MAX_RETRY_MS, Math.max(own, (retryAfterSec ?? 0) * 1000));
+    // The server's own Retry-After is honoured, never beyond the ceiling. A refused key waits the longest.
+    retryDelayMs = atLongest ? MAX_RETRY_MS : Math.min(MAX_RETRY_MS, Math.max(own, (retryAfterSec ?? 0) * 1000));
     nextAttemptAt = now() + retryDelayMs;
   }
 
@@ -305,17 +394,26 @@ export function createCollector(options: CollectorOptions): Collector {
   /** Sends what is waiting, in order. Returns false when the collector's own files could not be written. */
   async function flushStage(): Promise<boolean> {
     while (outbox.pending > 0) {
+      if (halted) return true;
       if (now() < nextAttemptAt) return true;
-      const batch = outbox.batch(BATCH_RECORDS);
+      const batch = outbox.batch(BATCH_RECORDS, MAX_POST_BYTES);
+      let meta: PostMeta;
+      try {
+        // The stream, the number and how many records this post covers are on the disk before the post is sent.
+        meta = outbox.prepare(batch.length);
+      } catch {
+        backoff();
+        return false;
+      }
       let res: PostResult;
       try {
-        res = await post(`${base}/v0/shots`, JSON.stringify({ records: batch }));
-      } catch {
-        server = 'down';
+        res = await post(`${base}${shotsPath}`, JSON.stringify({ records: batch }), meta);
+      } catch (e) {
+        server = e instanceof Error && e.message === GATE_MESSAGE ? 'answer-pending' : 'down';
         backoff();
         return true;
       }
-      if (res.status === 200 && countsAddUp(res.body, batch.length)) {
+      if (res.status === 200 && res.tooBig !== true && countsAddUp(res.body, batch.length)) {
         server = 'up';
         try {
           outbox.markSent(batch.length);
@@ -326,8 +424,8 @@ export function createCollector(options: CollectorOptions): Collector {
         failures = 0;
         retryDelayMs = 0;
         nextAttemptAt = 0;
-      } else if (res.status === 400 || res.status === 413) {
-        // The server will never take this batch. Keep it in the refused file and move on.
+      } else if ((res.status === 400 || res.status === 413) && res.tooBig !== true) {
+        // The server will never take this batch. Keep it in the refused file and move on. The number is not used up.
         server = 'up';
         try {
           outbox.markRefused(batch.length, res.status, now());
@@ -339,9 +437,31 @@ export function createCollector(options: CollectorOptions): Collector {
         retryDelayMs = 0;
         nextAttemptAt = 0;
       } else {
-        // Nothing is marked: a redirect (never followed), a 200 that is not the hub's own answer, or any other answer.
-        server = res.status === 200 ? 'unexpected' : res.status >= 300 && res.status < 400 ? 'redirect' : res.status === 503 ? 'busy' : `refusing-${res.status}`;
-        backoff(res.retryAfterSec);
+        // Nothing is marked: a redirect (never followed), a 200 that is not the hub's own answer, an answer too long to read, or any other answer.
+        server =
+          res.tooBig === true || res.status === 200
+            ? 'unexpected'
+            : res.status >= 300 && res.status < 400
+              ? 'redirect'
+              : res.status === 401
+                ? 'key-refused'
+                : res.status === 403
+                  ? 'wrong-bay'
+                  : res.status === 409
+                    ? 'folder-refused'
+                    : res.status === 503
+                      ? isJournalUnavailable(res.body)
+                        ? 'hub-needs-restart'
+                        : 'busy'
+                      : `refusing-${res.status}`;
+        if (server === 'folder-refused') {
+          // This data folder is not the one the server expects. Nothing more is sent until the program is restarted.
+          halted = true;
+          retryDelayMs = 0;
+          options.onEvent?.('folder-refused');
+          return true;
+        }
+        backoff(res.retryAfterSec, server === 'key-refused' || server === 'wrong-bay');
         return true;
       }
     }
