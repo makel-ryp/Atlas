@@ -39,8 +39,8 @@ import {
   golfHandicapHistory,
   atlasIntakeSubmissions,
 } from '@ryp/eco/schema'
-
-const SEED_PASSWORD = process.env.SEED_PASSWORD ?? 'RypDemo!2026'
+import { seedPassword, seedDoneLine } from './seedPassword'
+import { checkEnvFiles, checkEnvSettings, seedFailureLine } from './seedEnvFile'
 
 interface SeedPerson {
   email: string
@@ -135,36 +135,90 @@ const schema = {
   atlasIntakeSubmissions,
 }
 
+// A database setting by name. When it is not set, this is the seed's own stop: the setting's name,
+// never a value, printed as itself, and the run ends before anything connects.
 function requireEnv(name: string): string {
   const value = process.env[name]
-  if (!value) throw new Error(`${name} is not set — copy .env.example and fill it in`)
+  if (!value) {
+    console.error(`${name} is not set. Put it in .env.local (or .env if there is no .env.local), as .env.example shows, and run the seed again. Nothing was changed.`)
+    process.exit(1)
+  }
   return value
 }
 
 // Reuse an existing auth user rather than failing on email-already-exists, so the script can be
-// re-run. The password is reset on every run so a forgotten demo password is never a blocker.
-async function upsertFirebaseUser(email: string, displayName: string): Promise<string> {
+// re-run. Every run sets each account's password to the value in SEED_PASSWORD. Only the owner
+// changes that password: everyone else's SEED_PASSWORD must be the current owner-held value, and
+// their run must never change it. The owner changes it by the sign-in service's reset email, where
+// the account's address receives mail; otherwise by setting only the password on each existing
+// account through the sign-in service's Admin SDK (found by its address, uid kept), with no Atlas
+// database write. Never by a run of this seed: it also rewrites the demo data and can stop part
+// way with only some passwords changed. Never delete and re-add a demo
+// account: it would get a new uid, so the next seed run would insert second rows and orphan the old.
+async function upsertFirebaseUser(
+  email: string,
+  displayName: string,
+  password: string,
+): Promise<string> {
   const auth = firebaseAuth()
   try {
     const existing = await auth.getUserByEmail(email)
-    await auth.updateUser(existing.uid, { password: SEED_PASSWORD, displayName })
+    await auth.updateUser(existing.uid, { password, displayName })
     return existing.uid
   } catch (err) {
     if ((err as { code?: string }).code !== 'auth/user-not-found') throw err
-    const created = await auth.createUser({ email, password: SEED_PASSWORD, displayName })
+    const created = await auth.createUser({ email, password, displayName })
     return created.uid
   }
 }
 
+// What the seed is doing, for the one line its own handler prints if the run fails. Plain words
+// only, never a value: the failure line shows this and an error code, never the error's own text.
+// An error raised outside main's promise (a dropped database connection, for example) can still be
+// printed by node or by the database helper, so seed output is kept out of public places.
+let step = 'starting'
+
 async function main() {
-  const appPool = new pg.Pool({ connectionString: requireEnv('DATABASE_URL') })
-  const billingPool = new pg.Pool({ connectionString: requireEnv('BILLING_DATABASE_URL') })
+  // Very first, before the checks below and before any connection: the env files this seed is
+  // started with must be plain UTF-8 text, and hold each of the two settings once, on a line of its
+  // own, with the value node read. Otherwise an older password can be in use with no sign.
+  try {
+    checkEnvFiles(process.cwd(), ['.env.local', '.env'])
+    checkEnvSettings(process.cwd(), ['.env.local', '.env'], {
+      SEED_PASSWORD: process.env.SEED_PASSWORD,
+      SEED_PASSWORD_LENGTH: process.env.SEED_PASSWORD_LENGTH,
+    })
+  } catch (err) {
+    console.error((err as Error).message)
+    process.exit(1)
+  }
+
+  // Then, before any connection is opened: the password comes from SEED_PASSWORD only, and
+  // the seed stops here with a plain message when it is not set.
+  let password: string
+  try {
+    password = seedPassword(process.env)
+  } catch (err) {
+    console.error((err as Error).message)
+    process.exit(1)
+  }
+
+  // Then the two database settings, by name: a missing one is the seed's own stop, printed as
+  // itself, before `step` is set to anything that can fail by a foreign error.
+  const appDatabaseUrl = requireEnv('DATABASE_URL')
+  const billingDatabaseUrl = requireEnv('BILLING_DATABASE_URL')
+
+  step = 'opening the two database pools'
+  const appPool = new pg.Pool({ connectionString: appDatabaseUrl })
+  const billingPool = new pg.Pool({ connectionString: billingDatabaseUrl })
 
   try {
     const seeded: { person: SeedPerson; userId: string; firebaseUid: string }[] = []
 
     for (const person of PEOPLE) {
-      const firebaseUid = await upsertFirebaseUser(person.email, person.displayName)
+      step = 'setting a demo account up in the sign-in service'
+      const firebaseUid = await upsertFirebaseUser(person.email, person.displayName, password)
+      step = 'writing a demo account to the database'
 
       // Mirrors eco's attachUser cold start: app.firebase_uid set, no user id yet, so the insert
       // is authorised by `users_insert`'s firebase_uid = app_private.firebase_uid() branch.
@@ -331,6 +385,7 @@ async function main() {
     // coach cannot approve their own request, which is what stops a coach granting themselves read
     // access to any player whose UUID they happen to know. Seeding it any other way would leave the
     // demo running on a path the product does not have.
+    step = 'linking the coach to the players'
     const coach = seeded.find((s) => s.person.role === 'coach')
     const firstPlayer = seeded.find((s) => s.person.role === 'user')
     if (coach && firstPlayer) {
@@ -415,7 +470,7 @@ async function main() {
       }
     }
 
-    console.log(`\nPassword for every seeded account: ${SEED_PASSWORD}`)
+    console.log(`\n${seedDoneLine(password)}`)
   } finally {
     await appPool.end()
     await billingPool.end()
@@ -423,6 +478,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error('seed failed:', err)
+  console.error(seedFailureLine(step, err))
   process.exit(1)
 })
