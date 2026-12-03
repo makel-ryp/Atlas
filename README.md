@@ -46,8 +46,12 @@ npm run seed
 
 Creates two players, a coach, a `coach_of` edge between them, and a `golf.handicap_history` row per
 player — in Firebase *and* in the database, because `firebase_uid` is the join key and a row with
-an invented uid is an account nobody can sign into. Idempotent; re-running resets the values and the
-password.
+an invented uid is an account nobody can sign into. Idempotent; re-running resets the values, and
+sets the password again to the value in `SEED_PASSWORD` (below).
+
+The seed needs two settings (see `.env.example`): `SEED_PASSWORD`, the password it sets on every seeded account, and `SEED_PASSWORD_LENGTH`, its number of characters. Since a run sets the accounts to the value in `SEED_PASSWORD`, only the owner changes the password: everyone else's `SEED_PASSWORD` must be the current password the owner holds, and their run must never change it. The owner changes it by the sign-in service's (Firebase's) reset email, where the account's address receives mail; otherwise by setting only the password on each existing account through the sign-in service's Admin SDK (an update of the existing user found by its address, which keeps its uid), with no write to the Atlas database. Not by a run of this seed: it also rewrites the demo data, and a failure part way leaves only some passwords changed. After a change, sign in as each of the four accounts, and keep seed runs paused until every checkout that will run one has this change and the current password. Never delete and re-add a demo account: it would get a new uid, so the next seed run would insert second rows and orphan the old ones. Set them once each, each on its own line, in `.env.local` (or `.env` if there is no `.env.local`), and change a value in place, in an editor. The password may hold only the letters A-Z and a-z, the digits and `! @ % ^ * - _ + = . , : ?`, with no quotes and no spaces around it, and must be at least 6 characters long. The seed stops with a message, and changes nothing, when the env file does not hold that. A finished run ends with a closing line that gives the password's length; if it does not show, do what the message says and run the seed again. A line that begins `seed failed while` means the run stopped part way and some accounts may already be set: fix the cause and run the seed again. That line, from the seed's own handler, gives the step and at most an error code or a standard error name; an error raised elsewhere (a dropped database connection, for example) can still be printed by node or by the database helper, so keep seed output out of public places. The owner gives out the value. Test the checks with `npm run test:seed`.
+
+**On Windows, do not use `npm run seed`:** with npm's default settings it does not reach node there. Start the seed with node directly, from the repo's folder: `node --env-file=.env.local --import tsx/esm scripts/seed.ts`, or with `--env-file=.env` on a PC that has no `.env.local`. Everything above holds for this command too.
 
 The `coach_of` edge is seeded through the real two-step consent loop rather than one privileged
 write: a coach may only REQUEST it (`status='pending'`); only the student may approve it. The seed
@@ -68,7 +72,7 @@ Room both take, and all three get run at once); Vite serves the client and proxi
 `vite.config.ts` reads the same `PORT`, so changing it in `.env` moves both halves.
 
 ```sh
-npm run dev:server     # Express on :5055, loads .env.local then .env
+npm run dev:server     # Express on :5055, loads .env.local (or .env when there is no .env.local)
 npm run dev            # Vite on :5173, proxying /api → :5055
 ```
 

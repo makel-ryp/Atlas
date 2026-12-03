@@ -22,6 +22,10 @@ writes to the same `ryp-core` database the hosted app reads:
 cd ~/dev/ATR/atlas && npm run seed
 ```
 
+The seed sets every demo account's password to the value in `SEED_PASSWORD`, so only the owner changes the password: everyone else's `SEED_PASSWORD` must be the current password the owner holds, and their run must never change it. The owner changes it by the sign-in service's (Firebase's) reset email, where the account's address receives mail; otherwise by setting only the password on each existing account through the sign-in service's Admin SDK (an update of the existing user found by its address, which keeps its uid), with no write to the Atlas database. Not by a run of this seed: it also rewrites the demo data, and a failure part way leaves only some passwords changed. After a change, sign in as each of the four accounts, and keep seed runs paused until every checkout that will run one has this change and the current password. Never delete and re-add a demo account: it would get a new uid, so the next seed run would insert second rows and orphan the old ones. Set `SEED_PASSWORD` and `SEED_PASSWORD_LENGTH` (the number of characters in the password) once each, each on its own line, in `.env.local` (or `.env` if there is no `.env.local`), and change a value in place, in an editor. Ask the owner for the value before the day, not at the cold start. The password must be at least 6 characters long. The seed stops with a message, and changes nothing, when the env file does not hold that. A finished run ends with a closing line that gives the password's length; if it does not show, do what the message says and run the seed again. A line that begins `seed failed while` means the run stopped part way and some accounts may already be set: fix the cause and run the seed again. That line, from the seed's own handler, gives the step and at most an error code or a standard error name; an error raised elsewhere (a dropped database connection, for example) can still be printed by node or by the database helper, so keep seed output out of public places.
+
+**On Windows, do not use `npm run seed`:** with npm's default settings it does not reach node there. Start the seed with node directly, from the repo's folder: `node --env-file=.env.local --import tsx/esm scripts/seed.ts`, or with `--env-file=.env` on a PC that has no `.env.local`. Look for the closing line either way.
+
 Then open the site in a **private window** — a remembered session skips the login screen, and step 1
 is the login screen. (From inside the coach dashboard there is now a **Sign out** link in the top
 banner; before it existed a coach had no way out at all.)
@@ -48,10 +52,12 @@ the fix is `npm run seed`, not the URL.
 
 | Account | Password | Who |
 | --- | --- | --- |
-| `demo.player1@rypgolf.com` | `RypDemo!2026` | Avery Lane — 4.2 handicap, approved student |
-| `demo.player2@rypgolf.com` | `RypDemo!2026` | Jordan Reyes — 17.8, **pending** approval |
-| `demo.coach@rypgolf.com` | `RypDemo!2026` | Sam Ellis, coach |
-| `demo.admin@rypgolf.com` | `RypDemo!2026` | Ops, admin |
+| `demo.player1@rypgolf.com` | `<DEMO_PASSWORD>` | Avery Lane — 4.2 handicap, approved student |
+| `demo.player2@rypgolf.com` | `<DEMO_PASSWORD>` | Jordan Reyes — 17.8, **pending** approval |
+| `demo.coach@rypgolf.com` | `<DEMO_PASSWORD>` | Sam Ellis, coach |
+| `demo.admin@rypgolf.com` | `<DEMO_PASSWORD>` | Ops, admin |
+
+`<DEMO_PASSWORD>`: ask the owner for it. Each run of the seed that finishes (its closing line shows) sets all four demo accounts to the value in `SEED_PASSWORD`. Only the owner changes the password: everyone else's `SEED_PASSWORD` must be the current password the owner holds, and their run must never change it. The owner changes it by the sign-in service's reset email, where the account's address receives mail; otherwise by a password-only update through the sign-in service's Admin SDK, as above, never by a seed run. Never delete and re-add a demo account (a new uid, so the next seed run would insert second rows and orphan the old ones).
 
 ⚠️ **Do not run `npm run seed` mid-demo.** It resets the pending coach edge, which step 4 needs, and
 it reopens every intake.
